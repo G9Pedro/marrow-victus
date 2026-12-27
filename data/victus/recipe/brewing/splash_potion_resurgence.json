@@ -1,0 +1,6 @@
+{
+  "type": "minecraft:brewing",
+  "input": {"item": "minecraft:splash_potion", "potion_contents": {"potions": "minecraft:regeneration"}},
+  "reagent": {"item": "minecraft:magma_cream"},
+  "output": {"id": "minecraft:splash_potion", "components": {"minecraft:potion_contents": {"potion": "victus:resurgence"}}}
+}

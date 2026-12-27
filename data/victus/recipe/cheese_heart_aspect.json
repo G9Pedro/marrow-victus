@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "tst",
+    "sus",
+    "tst"
+  ],
+  "key": {
+    "s": "minecraft:milk_bucket",
+    "u": "victus:blank_heart_aspect",
+    "t": "minecraft:brown_mushroom"
+  },
+  "result": {
+    "id": "victus:cheese_heart_aspect"
+  }
+}

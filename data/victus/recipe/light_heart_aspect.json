@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "tst",
+    "sus",
+    "tst"
+  ],
+  "key": {
+    "s": "minecraft:phantom_membrane",
+    "u": "victus:blank_heart_aspect",
+    "t": "minecraft:feather"
+  },
+  "result": {
+    "id": "victus:light_heart_aspect"
+  }
+}

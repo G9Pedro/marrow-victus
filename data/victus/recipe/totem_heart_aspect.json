@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "sus",
+    "uau",
+    "sus"
+  ],
+  "key": {
+    "s": "minecraft:end_crystal",
+    "u": "minecraft:totem_of_undying",
+    "a": "victus:blank_heart_aspect"
+  },
+  "result": {
+    "id": "victus:totem_heart_aspect"
+  }
+}

@@ -1,0 +1,133 @@
+namespace victus
+
+// The rules of the hearts, without any world: charging, breaking and saving.
+
+/// Most hearts one player can hold. Capacity is half the maximum health, which other mods can raise.
+pub const MAX_HEARTS: u64 = 200u64
+/// Most players read from a save.
+priv const MAX_OWNERS: u64 = 100000u64
+priv const SAVE_MAGIC: u32 = 0x3143_4956u32
+/// Effects a potion heart keeps.
+pub const MAX_EFFECTS: u64 = 16u64
+
+pub struct Heart {
+    pub kind: u8
+    /// Ticks left to charge, `-1` when charged.
+    pub cool: i32
+    /// A totem heart that used up a totem charges faster.
+    pub had_totem: bool
+    /// What a potion heart holds.
+    pub effects: Vec<marrow.EntityEffect>
+}
+
+pub struct Owner {
+    pub hi: u64
+    pub lo: u64
+    pub hearts: Vec<Heart>
+}
+
+pub fn duration(kind: u8, had_totem: bool) -> i32 {
+    if kind == TOTEM && had_totem { 200i32 } else { recharge_ticks(kind) }
+}
+
+/// A new heart starts empty, as upstream.
+pub fn new_heart(kind: u8) -> Heart {
+    Heart { kind, cool: recharge_ticks(kind), had_totem: false, effects: Vec.new<marrow.EntityEffect>() }
+}
+
+/// How many hearts fit the maximum health.
+pub fn capacity(max_health: f32) -> u64 {
+    if !(max_health >= 2.0f32) { return 0u64 }
+    let n: u64 = std.f32.floor(max_health / 2.0f32).to_u64()
+    if n > MAX_HEARTS { MAX_HEARTS } else { n }
+}
+
+/// The heart that holds the last point of `health`: it and all above it break.
+pub fn affected_index(health: f32) -> u64 {
+    let v: f32 = std.f32.ceil((health + 1.0f32) / 2.0f32) - 1.0f32
+    if v > 0.0f32 { v.to_u64() } else { 0u64 }
+}
+
+/// Seven pixels of picture, filled as the heart charges.
+pub fn bar_width(kind: u8, cool: i32, had_totem: bool) -> u8 {
+    if cool < 0i32 { return 7u8 }
+    let d: i32 = duration(kind, had_totem)
+    let done: i32 = if cool > d { 0i32 } else { d - cool }
+    ((done * 14i32 + d) / (d * 2i32)).to_u8()
+}
+
+/// One charging step of one heart. Returns whether it is charged and may act this tick.
+pub fn charge(mut h: Heart, rate: i32) -> bool {
+    if h.cool > -1i32 { h.cool -= rate }
+    if h.cool < -1i32 {
+        h.cool = -1i32
+        return false
+    }
+    h.cool == -1i32
+}
+
+/// Skips a share of the charge time of a heart that is not charged.
+pub fn skip(mut h: Heart, share: f32) {
+    if h.cool == -1i32 { return }
+    h.cool -= (duration(h.kind, h.had_totem).to_f32() * share).to_i32()
+    if h.cool < -1i32 { h.cool = -1i32 }
+}
+
+pub fn save_bytes(owners: Vec<Owner>) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.new()
+    w.push_u32_le(SAVE_MAGIC)
+    w.push_u32_le(owners.len().to_u32())
+    for i in 0u64..owners.len() {
+        w.push_u64_le(owners[i].hi)
+        w.push_u64_le(owners[i].lo)
+        w.push_u16_le(owners[i].hearts.len().to_u16())
+        for j in 0u64..owners[i].hearts.len() {
+            w.push_u8(owners[i].hearts[j].kind)
+            w.push_i32_le(owners[i].hearts[j].cool)
+            w.push_u8(if owners[i].hearts[j].had_totem { 1u8 } else { 0u8 })
+            w.push_u8(owners[i].hearts[j].effects.len().to_u8())
+            for e in 0u64..owners[i].hearts[j].effects.len() {
+                let eff: marrow.EntityEffect = owners[i].hearts[j].effects[e]
+                w.push_u64_le(eff.effect_hash)
+                w.push_i32_le(eff.amplifier)
+                w.push_i32_le(eff.duration_ticks)
+                w.push_u32_le(eff.flags)
+            }
+        }
+    }
+    w.into_vec()
+}
+
+/// The hearts of a save, or `.None` for a blob that cannot be read.
+pub fn read_save(bytes: [u8]) -> Option<Vec<Owner>> {
+    let r: prim.ByteReader = prim.ByteReader.new(bytes)
+    if r.read_u32_le()? != SAVE_MAGIC { return .None }
+    let total: u64 = r.read_u32_le()?.to_u64()
+    if total > MAX_OWNERS { return .None }
+    let out: Vec<Owner> = Vec.new<Owner>()
+    for _ in 0u64..total {
+        let hi: u64 = r.read_u64_le()?
+        let lo: u64 = r.read_u64_le()?
+        let n: u64 = r.read_u16_le()?.to_u64()
+        if n > MAX_HEARTS { return .None }
+        let hearts: Vec<Heart> = Vec.new<Heart>()
+        for _ in 0u64..n {
+            let kind: u8 = r.read_u8()?
+            let cool: i32 = r.read_i32_le()?
+            let had_totem: bool = r.read_u8()? != 0u8
+            let count: u64 = r.read_u8()?.to_u64()
+            if kind >= KINDS || count > MAX_EFFECTS { return .None }
+            let effects: Vec<marrow.EntityEffect> = Vec.new<marrow.EntityEffect>()
+            for _ in 0u64..count {
+                let effect_hash: u64 = r.read_u64_le()?
+                let amplifier: i32 = r.read_i32_le()?
+                let duration_ticks: i32 = r.read_i32_le()?
+                let flags: u32 = r.read_u32_le()?
+                effects.push(marrow.EntityEffect { effect_hash, amplifier, duration_ticks, flags })
+            }
+            hearts.push(Heart { kind, cool, had_totem, effects: move effects })
+        }
+        out.push(Owner { hi, lo, hearts: move hearts })
+    }
+    .Some(move out)
+}

@@ -1,0 +1,15 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "sss",
+    "sas",
+    "sss"
+  ],
+  "key": {
+    "s": "minecraft:cooked_beef",
+    "a": "victus:blank_heart_aspect"
+  },
+  "result": {
+    "id": "victus:grilled_heart_aspect"
+  }
+}

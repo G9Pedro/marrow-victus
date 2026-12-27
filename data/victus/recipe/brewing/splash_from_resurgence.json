@@ -1,0 +1,6 @@
+{
+  "type": "minecraft:brewing",
+  "input": {"item": "minecraft:potion", "potion_contents": {"potions": "victus:resurgence"}},
+  "reagent": {"item": "minecraft:gunpowder"},
+  "output": {"id": "minecraft:splash_potion", "components": {"minecraft:potion_contents": {"potion": "victus:resurgence"}}}
+}

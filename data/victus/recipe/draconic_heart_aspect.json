@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "tst",
+    "sus",
+    "tst"
+  ],
+  "key": {
+    "s": "minecraft:chorus_fruit",
+    "u": "victus:blank_heart_aspect",
+    "t": "minecraft:dragon_breath"
+  },
+  "result": {
+    "id": "victus:draconic_heart_aspect"
+  }
+}

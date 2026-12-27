@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "hsn",
+    "sus",
+    "nsh"
+  ],
+  "key": {
+    "s": "minecraft:glow_ink_sac",
+    "u": "victus:blank_heart_aspect",
+    "h": "minecraft:heart_of_the_sea",
+    "n": "minecraft:nautilus_shell"
+  },
+  "result": {
+    "id": "victus:ocean_heart_aspect"
+  }
+}

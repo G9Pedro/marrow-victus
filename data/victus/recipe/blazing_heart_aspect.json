@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "tst",
+    "sus",
+    "tst"
+  ],
+  "key": {
+    "s": "minecraft:magma_cream",
+    "u": "victus:blank_heart_aspect",
+    "t": "minecraft:blaze_rod"
+  },
+  "result": {
+    "id": "victus:blazing_heart_aspect"
+  }
+}

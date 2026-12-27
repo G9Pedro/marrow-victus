@@ -1,0 +1,37 @@
+// Unofficial Marrow port of Victus (MIT).
+// Not made by, endorsed by, or affiliated with the upstream author.
+Mod {
+    id: "victus"
+    name: "Victus (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "Heart aspects: special hearts that take the place of your normal ones, each with its own effect when it breaks. Unofficial Marrow port of glisco's Victus."
+    side: .Both
+    sdk: "^0.3.18"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["G9Pedro", "glisco03 (upstream)"]
+    repo: "https://github.com/G9Pedro/marrow-victus"
+    homepage: "https://github.com/G9Pedro/marrow-victus"
+    issues: "https://github.com/G9Pedro/marrow-victus/issues"
+    icon: "assets/victus/icon.png"
+    caps: [.WorldRead, .WorldWrite, .Save, .Net, .Hud, .Assets]
+    item_uses: ["minecraft:potion"]
+    hooks: [
+        .Init,
+        .WorldLoad,
+        .WorldSave,
+        .PlayerJoin,
+        .ServerTick,
+        .Shutdown,
+        .LivingDamaged,
+        .LivingDeath,
+        .ItemAction,
+        .LootModify,
+        .ItemLost,
+        .XpOrb,
+        .NetS2c,
+        .NetC2s,
+        .HudPhase,
+    ]
+    deps: []
+}

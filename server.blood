@@ -1,0 +1,1177 @@
+namespace victus
+
+// The server: who has which hearts, what breaks them and what they do.
+
+/// Channel of the messages to clients.
+pub fn channel() -> u64 { content.id_hash_full("victus:hearts") }
+
+pub const PKT_HEARTS: u8 = 1u8
+pub const PKT_ACTIVATE: u8 = 2u8
+/// From the client: send the hearts again.
+pub const PKT_ASK: u8 = 3u8
+
+// What waits until the hit is over. A hook that changes health or deals damage while the game
+// is still applying a hit would be overwritten, so it happens on the next tick.
+pub const DO_HEAL: u8 = 1u8
+pub const DO_DAMAGE: u8 = 2u8
+pub const DO_EXPLODE: u8 = 3u8
+pub const DO_ARROWS: u8 = 4u8
+pub const DO_BLAZE: u8 = 5u8
+pub const DO_VEXES: u8 = 6u8
+pub const DO_GOLEM: u8 = 7u8
+pub const DO_EAT: u8 = 8u8
+pub const DO_CLEANSE: u8 = 9u8
+/// `n` ticks of `effect` at level `amount`.
+pub const DO_EFFECT: u8 = 10u8
+pub const DO_POTION: u8 = 11u8
+
+pub struct Todo {
+    pub what: u8
+    pub player: u32
+    pub amount: f32
+    pub n: i32
+    pub effect: u64
+    pub effects: Vec<marrow.EntityEffect>
+}
+
+/// What the server remembers about an online player until they leave.
+@derive(Copy)
+pub struct Live {
+    pub player: u32
+    pub hi: u64
+    pub lo: u64
+    pub dim: i32
+    /// What the client was last told.
+    pub sig: u64
+    /// Hearts (by place) whose armour is on.
+    pub armor: u64
+    pub icy: bool
+    pub seen: bool
+}
+
+/// A player whom a heart keeps from dying.
+@derive(Copy)
+pub struct Saver {
+    pub player: u32
+    pub health: f32
+}
+
+/// The cloud of a draconic heart.
+pub struct Cloud {
+    pub dim: i32
+    pub pos: marrow.Vec3d
+    pub owner: u32
+    pub age: u32
+    /// Who was hit, and the age at which the cloud may hit them again.
+    pub hit: Vec<(u64, u32)>
+}
+
+/// A vex that fights for a player.
+@derive(Copy)
+pub struct Vex {
+    pub id: ai.EntityId
+    pub owner: u32
+    pub dim: i32
+    pub left: u32
+}
+
+/// An evoker turning a blank heart into an evoking one.
+@derive(Copy)
+pub struct Convert {
+    pub item: ai.EntityId
+    pub evoker: ai.EntityId
+    pub dim: i32
+    pub left: u32
+}
+
+pub struct Server {
+    pub owners: Vec<Owner>
+    pub live: Vec<Live>
+    pub todo: Vec<Todo>
+    pub savers: Vec<Saver>
+    pub clouds: Vec<Cloud>
+    pub vexes: Vec<Vex>
+    pub converts: Vec<Convert>
+    /// The save was read; a save that cannot be read is never written over.
+    pub loaded: bool
+    /// It could not be read: not asked again until the world loads again.
+    pub broken: bool
+    pub dirty: bool
+    pub tick: u64
+    pub rng: u64
+    /// The mob whose blank heart was last rolled for.
+    pub rolled: u64
+}
+
+priv fn server_new() -> std.Box<Server> {
+    std.Box.new(Server {
+        owners: Vec.new<Owner>(), live: Vec.new<Live>(), todo: Vec.new<Todo>(), savers: Vec.new<Saver>(),
+        clouds: Vec.new<Cloud>(), vexes: Vec.new<Vex>(), converts: Vec.new<Convert>(), loaded: false, broken: false, dirty: false,
+        tick: 0u64, rng: 0x9E37_79B9_7F4A_7C15u64, rolled: 0u64
+    })
+}
+
+pub fn claim() -> Option<marrow.StateLease<std.Box<Server>>> needs { marrow.Core } {
+    marrow.state_claim_server<std.Box<Server>>(server_new)
+}
+
+priv fn save_key() -> u64 { content.id_hash_full("victus:hearts") }
+
+pub fn load(mut s: Server) needs { marrow.Save } {
+    if s.loaded || s.broken { return }
+    let none: [u8; 1] = [0u8]
+    let n: i64 = marrow.Save.load_blob(save_key(), mut none[0u64..0u64])
+    // `-1` says there is no save yet.
+    if n == -1i64 || n == 0i64 {
+        s.loaded = true
+        return
+    }
+    s.broken = true
+    if n < 0i64 || n > 64_000_000i64 { return }
+    let bytes: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
+    if marrow.Save.load_blob(save_key(), mut bytes.view_of_mut()) != n { return }
+    let .Some(found) = read_save(bytes.view_of()) else { return }
+    s.owners = move found
+    s.broken = false
+    s.loaded = true
+}
+
+priv fn save(mut s: Server) needs { marrow.Save } {
+    if !s.loaded || !s.dirty { return }
+    let bytes: Vec<u8> = save_bytes(s.owners)
+    if marrow.Save.save_blob(save_key(), bytes.view_of()) { s.dirty = false }
+}
+
+priv fn dice(mut rng: u64, below: u64) -> u64 {
+    let x: u64 = rng
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    rng = x
+    if below == 0u64 { 0u64 } else { (x >> 11u64) % below }
+}
+
+priv fn owner_at(s: Server, hi: u64, lo: u64) -> Option<u64> {
+    for i in 0u64..s.owners.len() {
+        if s.owners[i].hi == hi && s.owners[i].lo == lo { return .Some(i) }
+    }
+    .None
+}
+
+/// The hearts of a player by place in `owners`, made when `make` and there is none. Without a
+/// readable save nobody gets hearts, so nothing that is in it can be lost.
+pub fn owner_of(mut s: Server, player: u32, make: bool) -> Option<u64> needs { marrow.WorldRead, marrow.Save } {
+    load(mut s)
+    if !s.loaded { return .None }
+    let .Some((hi, lo)) = marrow.WorldRead.player_uuid(player) else { return .None }
+    if owner_at(s, hi, lo) is .Some(i) { return .Some(i) }
+    if !make { return .None }
+    s.owners.push(Owner { hi, lo, hearts: Vec.new<Heart>() })
+    .Some(s.owners.len() - 1u64)
+}
+
+priv fn live_at(mut s: Server, player: u32) -> u64 needs { marrow.WorldRead } {
+    for i in 0u64..s.live.len() {
+        if s.live[i].player == player { return i }
+    }
+    let (hi, lo) = marrow.WorldRead.player_uuid(player) ?? (0u64, 0u64)
+    s.live.push(Live { player, hi, lo, dim: marrow.WorldRead.player_dim(player), sig: 0u64, armor: 0u64, icy: false, seen: true })
+    s.live.len() - 1u64
+}
+
+// The host's entity id of a player is not the player id: it has a tag in the upper half.
+priv fn entity(player: u32) -> ai.EntityId { marrow.player_entity(player) }
+
+// Damage that waits until the hook is over. `apply_damage_ex` runs at once, inside it, where
+// the host skips `.LivingDamaged`: no heart of the victim would break or save them.
+priv fn hurt(victim: ai.EntityId, kind: str, amount: f32) needs { marrow.WorldWrite } {
+    let _: marrow.DamageEvent = marrow.WorldWrite.apply_damage(victim, content.id_hash_full(kind), amount, ai.ENTITY_NULL)
+}
+
+priv fn sound(dim: i32, at: marrow.Vec3d, id: str, volume: f32, pitch: f32) needs { marrow.WorldWrite } {
+    marrow.WorldWrite.play_sound(content.id_hash_full(id), 0u64, dim, at, volume, pitch,
+        marrow.encode_client_sound_flags(marrow.SOUND_SOURCE_PLAYERS, false) ?? 0u16)
+}
+
+priv fn particles(dim: i32, id: str, at: marrow.Vec3d, spread: f64, speed: f32, count: u32) needs { marrow.WorldWrite } {
+    let delta: marrow.Vec3d = marrow.Vec3d { x: spread, y: spread, z: spread }
+    let _: bool = marrow.WorldWrite.spawn_particle(dim, content.id_hash_full(id), at, delta, speed, count, 0u64, 0u32)
+}
+
+priv fn raise(at: marrow.Vec3d, by: f64) -> marrow.Vec3d { marrow.Vec3d { x: at.x, y: at.y + by, z: at.z } }
+
+/// The particles and sound of a heart gained or lost.
+priv fn heart_puff(player: u32, broken: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let dim: i32 = marrow.WorldRead.player_dim(player)
+    let at: marrow.Vec3d = marrow.WorldRead.player_pos(player)
+    particles(dim, if broken { "minecraft:angry_villager" } else { "minecraft:heart" }, raise(at, 1.0f64), 0.5f64, 0.1f32, 20u32)
+    sound(dim, at, if broken { "minecraft:entity.blaze.hurt" } else { "minecraft:block.beacon.power_select" }, 1.0f32, 0.5f32)
+}
+
+priv fn later(mut s: Server, what: u8, player: u32) {
+    s.todo.push(Todo { what, player, amount: 0.0f32, n: 0i32, effect: 0u64, effects: Vec.new<marrow.EntityEffect>() })
+}
+
+priv fn later_effect(mut s: Server, player: u32, effect: str, ticks: i32, level: u8) {
+    s.todo.push(Todo {
+        what: DO_EFFECT, player, amount: level.to_f32(), n: ticks, effect: content.id_hash_full(effect),
+        effects: Vec.new<marrow.EntityEffect>()
+    })
+}
+
+priv fn later_amount(mut s: Server, what: u8, player: u32, amount: f32) {
+    s.todo.push(Todo { what, player, amount, n: 0i32, effect: 0u64, effects: Vec.new<marrow.EntityEffect>() })
+}
+
+/// What one charged heart does when it breaks. Returns the health the player is left with.
+priv fn on_break(
+    mut s: Server, at: u64, i: u64, player: u32, fall: bool, before: f32, max_health: f32, health: f32,
+) -> f32 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let kind: u8 = s.owners[at].hearts[i].kind
+    if kind == BUNDLE {
+        // A heal does nothing for the dead.
+        return if health > 0.0f32 { health + 4.0f32 } else { health }
+    }
+    if kind == LIGHT {
+        if !fall { return health }
+        sound(marrow.WorldRead.player_dim(player), marrow.WorldRead.player_pos(player), "minecraft:item.totem.use", 1.0f32, 2.0f32)
+        activate(player, LIGHT)
+        return before
+    }
+    if kind == TOTEM {
+        // What was really taken counts: what a slot seemed to hold may be a tick old.
+        let taken: marrow.TransferResult = marrow.WorldWrite.player_inventory_transfer(
+            player, marrow.STORAGE_SLOT_ANY, content.id_hash_full("minecraft:totem_of_undying"), 0u32, -1i64, 0u16, false)
+        s.owners[at].hearts[i].had_totem = taken.moved != 0i64
+        let gain: f32 = if taken.moved != 0i64 { 15.0f32 } else { 5.0f32 }
+        sound(marrow.WorldRead.player_dim(player), marrow.WorldRead.player_pos(player), "minecraft:item.totem.use", 1.0f32, 1.0f32)
+        activate(player, TOTEM)
+        return health + gain
+    }
+    if kind == EMERALD {
+        for j in 0u64..s.owners[at].hearts.len() { skip(mut s.owners[at].hearts[j], 0.2f32) }
+    } else if kind == CREEPER {
+        later(mut s, DO_EXPLODE, player)
+    } else if kind == ARCHERY {
+        later(mut s, DO_ARROWS, player)
+    } else if kind == BLAZING {
+        later(mut s, DO_BLAZE, player)
+    } else if kind == EVOKING {
+        later(mut s, DO_VEXES, player)
+    } else if kind == IRON {
+        later(mut s, DO_GOLEM, player)
+    } else if kind == GRILLED {
+        later(mut s, DO_EAT, player)
+    } else if kind == CHEESE {
+        later(mut s, DO_CLEANSE, player)
+    } else if kind == DRACONIC {
+        s.clouds.push(Cloud {
+            dim: marrow.WorldRead.player_dim(player), pos: marrow.WorldRead.player_pos(player), owner: player, age: 0u32,
+            hit: Vec.new<(u64, u32)>()
+        })
+    } else if kind == GOLDEN {
+        let share: f32 = 1.0f32 - i.to_f32() / (max_health / 2.0f32)
+        let level: f32 = std.f32.floor(share * 5.0f32 + 0.5f32) - 1.0f32
+        later_effect(mut s, player, "minecraft:absorption", 600i32, if level > 0.0f32 { level.to_u8() } else { 0u8 })
+    } else if kind == ICY {
+        later_effect(mut s, player, "minecraft:slowness", 200i32, 0u8)
+    } else if kind == SWEET {
+        later_effect(mut s, player, "minecraft:speed", 150i32, 1u8)
+    } else if kind == OCEAN {
+        later_effect(mut s, player, "minecraft:conduit_power", 0i32, 0u8)
+        later_effect(mut s, player, "minecraft:dolphins_grace", 0i32, 0u8)
+    } else if kind == POTION {
+        let held: Vec<marrow.EntityEffect> = std.mem.replace<Vec<marrow.EntityEffect>>(mut s.owners[at].hearts[i].effects, Vec.new<marrow.EntityEffect>())
+        s.todo.push(Todo { what: DO_POTION, player, amount: 0.0f32, n: 0i32, effect: 0u64, effects: move held })
+    } else if kind == DIAMOND {
+        armor_off(mut s, player, i)
+    }
+    health
+}
+
+priv fn activate(player: u32, kind: u8) needs { marrow.Net } {
+    let msg: [u8; 2] = [PKT_ACTIVATE, kind]
+    let _: bool = marrow.Net.send_player(player, channel(), msg)
+}
+
+priv fn armor_id(i: u64) -> str { "victus:diamond_$i" }
+
+priv fn armor_off(mut s: Server, player: u32, i: u64) needs { marrow.WorldWrite, marrow.WorldRead } {
+    if i >= 64u64 { return }
+    let at: u64 = live_at(mut s, player)
+    if (s.live[at].armor & (1u64 << i)) == 0u64 { return }
+    s.live[at].armor = s.live[at].armor ^ (1u64 << i)
+    let id: str = armor_id(i)
+    let _: bool = marrow.WorldWrite.entity_attr_modifier_remove(entity(player), content.id_hash_full("minecraft:armor"), id)
+    let _: bool = marrow.WorldWrite.entity_attr_modifier_remove(entity(player), content.id_hash_full("minecraft:armor_toughness"), id)
+}
+
+priv fn armor_on(mut s: Server, live: u64, i: u64) needs { marrow.WorldWrite } {
+    if i >= 64u64 || (s.live[live].armor & (1u64 << i)) != 0u64 { return }
+    s.live[live].armor = s.live[live].armor | (1u64 << i)
+    let who: ai.EntityId = entity(s.live[live].player)
+    let id: str = armor_id(i)
+    let _: bool = marrow.WorldWrite.entity_attr_modifier_set(who, content.id_hash_full("minecraft:armor"), id, 4.0f64, marrow.ATTR_OP_ADD_VALUE, false)
+    let _: bool = marrow.WorldWrite.entity_attr_modifier_set(who, content.id_hash_full("minecraft:armor_toughness"), id, 1.0f64, marrow.ATTR_OP_ADD_VALUE, false)
+}
+
+/// A hit that reaches health breaks the heart at the new health and every heart above it.
+pub fn on_living_damaged(ev: marrow.LivingDamagedEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    if !(ev.damage > 0.0f32) { return }
+    let .Some(player) = marrow.entity_network_id(ev.victim) else { return }
+    // Mobs have no UUID among the players.
+    if marrow.WorldRead.player_uuid(player).is_none() { return }
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    let .Some(at) = owner_of(mut v[0u64], player, false) else { return }
+    let .Some(vitals) = marrow.WorldRead.player_vitals(player) else { return }
+    let after: f32 = if ev.health_before > ev.damage { ev.health_before - ev.damage } else { 0.0f32 }
+    let cap: u64 = capacity(vitals.max_health)
+    let n: u64 = v[0u64].owners[at].hearts.len()
+    let i: u64 = if n < cap { n } else { cap }
+    let low: u64 = affected_index(after)
+    let fall: bool = ev.damage_type_hash == content.id_hash_full("minecraft:fall")
+        || ev.damage_type_hash == content.id_hash_full("minecraft:ender_pearl")
+        || ev.damage_type_hash == content.id_hash_full("minecraft:stalagmite")
+    let health: f32 = after
+    while i > low {
+        i -= 1u64
+        let h: bool = v[0u64].owners[at].hearts[i].cool == -1i32
+        if h { health = on_break(mut v[0u64], at, i, player, fall, ev.health_before, vitals.max_health, health) }
+        v[0u64].owners[at].hearts[i].cool = duration(v[0u64].owners[at].hearts[i].kind, v[0u64].owners[at].hearts[i].had_totem)
+        v[0u64].dirty = true
+    }
+    if health > vitals.max_health { health = vitals.max_health }
+    if after <= 0.0f32 && health > 0.0f32 {
+        v[0u64].savers.push(Saver { player, health })
+    } else if health > after && after > 0.0f32 {
+        later_amount(mut v[0u64], DO_HEAL, player, health - after)
+    }
+}
+
+/// Death is stopped for a player a heart saved. A new life or body loses the armour and ice.
+pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(ev) = marrow.WorldRead.living_death_event() else { return }
+    if ev.player_id == 0u32 { return }
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    if ev.kind == marrow.LIVING_DEATH_EV_RESPAWN {
+        forget(mut v[0u64], ev.player_id)
+        forget(mut v[0u64], ev.old_player_id)
+        return
+    }
+    if ev.kind != marrow.LIVING_DEATH_EV_TOTEM_CHECK { return }
+    let i: u64 = v[0u64].savers.len()
+    while i > 0u64 {
+        i -= 1u64
+        if v[0u64].savers[i].player == ev.player_id {
+            marrow.Core.cancel_event()
+            let _: bool = marrow.WorldWrite.player_set_health(ev.player_id, v[0u64].savers[i].health)
+            let _: bool = try { let _used = v[0u64].savers.swap_remove(i)?; true } catch { std.NotFound { .. } => false }
+            return
+        }
+    }
+}
+
+priv fn forget(mut s: Server, player: u32) {
+    let i: u64 = s.live.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.live[i].player == player {
+            let _: bool = try { let _gone = s.live.swap_remove(i)?; true } catch { std.NotFound { .. } => false }
+        }
+    }
+}
+
+pub fn on_player_join() needs { marrow.Core } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    forget(mut v[0u64], ev.player_id)
+}
+
+// The message with the hearts that show, and a number that changes when it would.
+priv fn hearts_sig(s: Server, at: Option<u64>, shown: u64) -> u64 {
+    let sig: u64 = 0xCBF2_9CE4_8422_2325u64 ^ shown
+    if at is .Some(k) {
+        for i in 0u64..shown {
+            let h: u64 = s.owners[k].hearts[i].kind.to_u64()
+                | (bar_width(s.owners[k].hearts[i].kind, s.owners[k].hearts[i].cool, s.owners[k].hearts[i].had_totem).to_u64() << 8u64)
+                | (s.owners[k].hearts[i].effects.len() << 16u64)
+                | (if s.owners[k].hearts[i].cool == -1i32 { 1u64 << 32u64 } else { 0u64 })
+            sig = (sig ^ h).wrapping_mul(0x0000_0100_0000_01B3u64)
+        }
+    }
+    sig
+}
+
+/// The colour a potion of these effects has, mixed as the game mixes it.
+priv fn potion_color(s: Server, k: u64, i: u64) -> u32 needs { marrow.Data } {
+    let r: u32 = 0u32
+    let g: u32 = 0u32
+    let b: u32 = 0u32
+    let total: u32 = 0u32
+    for e in 0u64..s.owners[k].hearts[i].effects.len() {
+        let .Some(info) = marrow.Data.effect_info(s.owners[k].hearts[i].effects[e].effect_hash) else { continue }
+        let weight: u32 = (s.owners[k].hearts[i].effects[e].amplifier + 1i32).to_u32()
+        r += weight * ((info.color >> 24u32) & 255u32)
+        g += weight * ((info.color >> 16u32) & 255u32)
+        b += weight * ((info.color >> 8u32) & 255u32)
+        total += weight
+    }
+    if total == 0u32 { return 0xFFFFFFu32 }
+    ((r / total) << 16u32) | ((g / total) << 8u32) | (b / total)
+}
+
+/// The hearts that show: their count, then kind, filled width, state and potion colour of each.
+pub fn hearts_packet(s: Server, at: Option<u64>, shown: u64) -> Vec<u8> needs { marrow.Data } {
+    let w: prim.ByteWriter = prim.ByteWriter.new()
+    w.push_u8(PKT_HEARTS)
+    w.push_u8(shown.to_u8())
+    if at is .Some(k) {
+        for i in 0u64..shown {
+            w.push_u8(s.owners[k].hearts[i].kind)
+            w.push_u8(bar_width(s.owners[k].hearts[i].kind, s.owners[k].hearts[i].cool, s.owners[k].hearts[i].had_totem))
+            w.push_u8(if s.owners[k].hearts[i].cool == -1i32 { 1u8 } else { 0u8 })
+            let potion: bool = s.owners[k].hearts[i].kind == POTION
+            w.push_u32_le(if potion { potion_color(s, k, i) } else { 0u32 })
+        }
+    }
+    w.into_vec()
+}
+
+priv fn effect_level(player: u32, effect: u64) -> i32 needs { marrow.WorldRead } {
+    let out: [marrow.ActiveEffect; 32] = [marrow.active_effect_empty(); 32]
+    let n: u32 = marrow.WorldRead.player_effects(player, mut out)
+    for i in 0u64..(if n > 32u32 { 32u64 } else { n.to_u64() }) {
+        if out[i].effect_hash == effect { return out[i].amplifier.to_i32() }
+    }
+    -1i32
+}
+
+// No ground friction at all, as upstream's slipperiness of 1.
+priv fn ice(player: u32, on: bool) needs { marrow.WorldWrite } {
+    let friction: u64 = content.id_hash_full("minecraft:friction_modifier")
+    if on {
+        let _: bool = marrow.WorldWrite.entity_attr_modifier_set(entity(player), friction, "victus:ice", -1.0f64, marrow.ATTR_OP_ADD_VALUE, false)
+    } else {
+        let _: bool = marrow.WorldWrite.entity_attr_modifier_remove(entity(player), friction, "victus:ice")
+    }
+}
+
+/// One tick of one online player: charging, the hearts that act while charged, and telling the client.
+priv fn tick_player(mut s: Server, live: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Data, marrow.Save } {
+    let player: u32 = s.live[live].player
+    let dim: i32 = marrow.WorldRead.player_dim(player)
+    if dim != s.live[live].dim {
+        s.live[live].dim = dim
+        // A new dimension may have dropped the modifiers: put on again what was on.
+        let on: u64 = s.live[live].armor
+        s.live[live].armor = 0u64
+        for i in 0u64..64u64 {
+            if (on & (1u64 << i)) != 0u64 { armor_on(mut s, live, i) }
+        }
+        if s.live[live].icy { ice(player, true) }
+    }
+    let at: Option<u64> = owner_at(s, s.live[live].hi, s.live[live].lo)
+    let count: u64 = if at is .Some(k) { s.owners[k].hearts.len() } else { 0u64 }
+    let empty: u64 = hearts_sig(s, .None, 0u64)
+    // Nothing to do for a player without hearts who has been told so.
+    if count == 0u64 && s.live[live].sig == empty && !s.live[live].icy && s.live[live].armor == 0u64 { return }
+    let .Some(vitals) = marrow.WorldRead.player_vitals(player) else { return }
+    if (vitals.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
+    let cap: u64 = capacity(vitals.max_health)
+    let shown: u64 = if count < cap { count } else { cap }
+    let icy: bool = false
+    let iron_broken: bool = false
+    if at is .Some(k) {
+        let rate: i32 = 1i32
+        for i in 0u64..shown {
+            if s.owners[k].hearts[i].cool != -1i32 {
+                let level: i32 = effect_level(player, content.id_hash_full("victus:resurgence"))
+                if level >= 0i32 { rate = 2i32 + level }
+                break
+            }
+        }
+        for i in 0u64..shown {
+            // A heart charges while the health reaches it.
+            if vitals.health <= (i * 2u64 + 1u64).to_f32() { break }
+            let was: i32 = s.owners[k].hearts[i].cool
+            let ready: bool = charge(mut s.owners[k].hearts[i], rate)
+            if s.owners[k].hearts[i].cool != was { s.dirty = true }
+            if !ready {
+                if s.owners[k].hearts[i].cool != -1i32 { break }
+                continue
+            }
+            let kind: u8 = s.owners[k].hearts[i].kind
+            if kind == DIAMOND {
+                armor_on(mut s, live, i)
+            } else if kind == OCEAN && vitals.health <= vitals.max_health * 0.75f32
+                && (vitals.flags & marrow.PLAYER_FLAG_UNDER_WATER) != 0u32 {
+                let _: bool = marrow.WorldWrite.player_effect(entity(player).bits, content.id_hash_full("minecraft:conduit_power"), 5i32, 0u8, true, true)
+                if vitals.health <= vitals.max_health * 0.25f32 {
+                    let _: bool = marrow.WorldWrite.player_effect(entity(player).bits, content.id_hash_full("minecraft:dolphins_grace"), 5i32, 0u8, true, true)
+                }
+            }
+        }
+        for i in 0u64..count {
+            let kind: u8 = s.owners[k].hearts[i].kind
+            if kind == ICY && s.owners[k].hearts[i].cool == -1i32 { icy = true }
+            if kind == IRON && s.owners[k].hearts[i].cool != -1i32 { iron_broken = true }
+        }
+    }
+    // Armour of hearts that are no longer there.
+    if s.live[live].armor != 0u64 {
+        for i in 0u64..64u64 {
+            if (s.live[live].armor & (1u64 << i)) == 0u64 { continue }
+            let kept: bool = if at is .Some(k) { i < shown && s.owners[k].hearts[i].kind == DIAMOND } else { false }
+            if !kept { armor_off(mut s, player, i) }
+        }
+    }
+    if icy != s.live[live].icy {
+        s.live[live].icy = icy
+        ice(player, icy)
+    }
+    if iron_broken && s.tick % 10u64 == 0u64 && vitals.health < vitals.max_health * 0.35f32 {
+        anger_golems(player, dim)
+    }
+    let sig: u64 = hearts_sig(s, at, shown)
+    if sig != s.live[live].sig {
+        s.live[live].sig = sig
+        let msg: Vec<u8> = hearts_packet(s, at, shown)
+        let _: bool = marrow.Net.send_player(player, channel(), msg.view_of())
+    }
+}
+
+priv fn around(at: marrow.Vec3d, wide: f64, high: f64, dim: i32, mut out: [ai.EntityId]) -> u64 needs { marrow.WorldRead } {
+    let low: marrow.Vec3d = marrow.Vec3d { x: at.x - wide, y: at.y - high, z: at.z - wide }
+    let top: marrow.Vec3d = marrow.Vec3d { x: at.x + wide, y: at.y + high, z: at.z + wide }
+    let n: u32 = marrow.WorldRead.entity_query_box(dim, low, top, mut out)
+    if n.to_u64() > out.len() { out.len() } else { n.to_u64() }
+}
+
+priv fn anger_golems(player: u32, dim: i32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let found: [ai.EntityId; 128] = [ai.ENTITY_NULL; 128]
+    let n: u64 = around(marrow.WorldRead.player_pos(player), 10.5f64, 10.5f64, dim, mut found)
+    let golem: u64 = content.id_hash_full("minecraft:iron_golem")
+    for i in 0u64..n {
+        let .Some(d) = marrow.WorldRead.entity_details(found[i]) else { continue }
+        if d.type_hash == golem && d.health > 0.0f32 {
+            let _: bool = marrow.WorldWrite.entity_set_target(found[i], entity(player), ai.ENTITY_NULL, 0u32)
+        }
+    }
+}
+
+/// Living things near a player that are neither them nor their pets.
+priv fn foes(player: u32, reach: f64, mut out: [ai.EntityId], mut at: [marrow.Vec3d]) -> u64 needs { marrow.WorldRead } {
+    let found: [ai.EntityId; 128] = [ai.ENTITY_NULL; 128]
+    let n: u64 = around(marrow.WorldRead.player_pos(player), reach + 0.5f64, reach + 0.5f64, marrow.WorldRead.player_dim(player), mut found)
+    let (hi, lo) = marrow.WorldRead.player_uuid(player) ?? (0u64, 0u64)
+    let count: u64 = 0u64
+    for i in 0u64..n {
+        if found[i].bits == entity(player).bits || count == out.len() { continue }
+        let .Some(d) = marrow.WorldRead.entity_details(found[i]) else { continue }
+        if (d.flags & marrow.ED_FLAG_LIVING) == 0u32 || d.health <= 0.0f32 { continue }
+        if (d.flags & marrow.ED_FLAG_HAS_OWNER) != 0u32 && d.owner_uuid_hi == hi && d.owner_uuid_lo == lo { continue }
+        out[count] = found[i]
+        at[count] = d.pos
+        count += 1u64
+    }
+    count
+}
+
+// Archery fires at up to three, blazing burns up to four, chosen at random.
+priv fn volley(mut rng: u64, player: u32, blaze: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let ids: [ai.EntityId; 64] = [ai.ENTITY_NULL; 64]
+    let at: [marrow.Vec3d; 64] = [marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }; 64]
+    let n: u64 = foes(player, if blaze { 4.0f64 } else { 3.0f64 }, mut ids, mut at)
+    let dim: i32 = marrow.WorldRead.player_dim(player)
+    let me: marrow.Vec3d = marrow.WorldRead.player_pos(player)
+    if blaze {
+        particles(dim, "minecraft:flame", me, 0.15f64, 0.15f32, 50u32)
+        sound(dim, me, "minecraft:entity.blaze.shoot", 1.0f32, 1.0f32)
+    }
+    let shots: u64 = if blaze { 4u64 } else { 3u64 }
+    let eye: f64 = (marrow.WorldRead.player_eye_height(player) ?? 1.62f32).to_f64()
+    for _ in 0u64..shots {
+        if n == 0u64 { return }
+        let pick: u64 = dice(mut rng, n)
+        let who: ai.EntityId = ids[pick]
+        let there: marrow.Vec3d = at[pick]
+        n -= 1u64
+        ids[pick] = ids[n]
+        at[pick] = at[n]
+        if blaze {
+            hurt(who, "minecraft:in_fire", 3.0f32)
+            let _: bool = marrow.WorldWrite.entity_set_fire(who, 80i32)
+        } else {
+            let vx: f64 = (there.x - me.x) * 0.25f64
+            let vy: f64 = (there.y - me.y) * 0.25f64
+            let vz: f64 = (there.z - me.z) * 0.25f64
+            let from: marrow.Vec3d = marrow.Vec3d { x: me.x + vx * 0.25f64, y: me.y + vy * 0.25f64 + eye, z: me.z + vz * 0.25f64 }
+            let bow: str = "{id:\"minecraft:bow\",count:1,components:{\"minecraft:enchantments\":{\"minecraft:punch\":2}}}"
+            let nbt: str = "{Motion:[${vx}d,${vy}d,${vz}d],pickup:0b,weapon:$bow}"
+            let _: ai.EntityId = marrow.WorldWrite.spawn_entity_nbt(dim, from, content.id_hash_full("minecraft:arrow"), nbt)
+        }
+    }
+}
+
+priv fn run_one(mut rng: u64, mut vexes: Vec<Vex>, t: Todo) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Data } {
+    let player: u32 = t.player
+    let dim: i32 = marrow.WorldRead.player_dim(player)
+    let at: marrow.Vec3d = marrow.WorldRead.player_pos(player)
+    if t.what == DO_HEAL {
+        let _: bool = marrow.WorldWrite.player_heal(player, t.amount)
+    } else if t.what == DO_DAMAGE {
+        hurt(entity(player), "minecraft:magic", t.amount)
+    } else if t.what == DO_EXPLODE {
+        // No source entity, so the blast hurts its owner too. No blocks break.
+        let _: bool = marrow.WorldWrite.explode(dim, at.x, at.y, at.z, 3.0f32, 0u32, ai.ENTITY_NULL)
+    } else if t.what == DO_ARROWS {
+        volley(mut rng, player, false)
+    } else if t.what == DO_BLAZE {
+        volley(mut rng, player, true)
+    } else if t.what == DO_VEXES {
+        for _ in 0u32..3u32 {
+            let pos: marrow.Vec3d = marrow.Vec3d {
+                x: at.x + dice(mut rng, 5u64).to_f64() - 2.0f64, y: at.y + 2.0f64 + dice(mut rng, 2u64).to_f64(),
+                z: at.z + dice(mut rng, 5u64).to_f64() - 2.0f64
+            }
+            // A summon with data skips the game's own setup, which hands a vex its sword.
+            let vex: ai.EntityId = marrow.WorldWrite.spawn_entity_nbt_now(dim, pos, content.id_hash_full("minecraft:vex"),
+                "{life_ticks:250,equipment:{mainhand:{id:\"minecraft:iron_sword\",count:1}},drop_chances:{mainhand:0.0f}}")
+            if vex.bits == 0u64 { continue }
+            let _: bool = marrow.WorldWrite.entity_set_target(vex, ai.ENTITY_NULL, entity(player), 1200u32)
+            vexes.push(Vex { id: vex, owner: player, dim, left: 260u32 })
+        }
+        sound(dim, at, "minecraft:entity.evoker.cast_spell", 1.0f32, 1.0f32)
+    } else if t.what == DO_GOLEM {
+        // The golem drops nothing, also after the world is loaded again.
+        let _: ai.EntityId = marrow.WorldWrite.spawn_entity_nbt(dim, at, content.id_hash_full("minecraft:iron_golem"), "{DeathLootTable:\"minecraft:empty\"}")
+    } else if t.what == DO_EAT {
+        let _: bool = marrow.WorldWrite.player_set_food(player, 6i32, 9.6f32, 0.0f32, marrow.FOOD_MASK_FOOD | marrow.FOOD_MASK_SATURATION | marrow.FOOD_MASK_ADD)
+        sound(dim, at, "minecraft:entity.player.burp", 0.5f32, 1.0f32)
+    } else if t.what == DO_CLEANSE {
+        let out: [marrow.ActiveEffect; 64] = [marrow.active_effect_empty(); 64]
+        let n: u32 = marrow.WorldRead.player_effects(player, mut out)
+        for i in 0u64..(if n > 64u32 { 64u64 } else { n.to_u64() }) {
+            let .Some(info) = marrow.Data.effect_info(out[i].effect_hash) else { continue }
+            if info.category == marrow.EFFECT_CAT_HARMFUL {
+                let _: bool = marrow.WorldWrite.player_effect(entity(player).bits, out[i].effect_hash, 0i32, 0u8, false, false)
+            }
+        }
+    } else if t.what == DO_EFFECT {
+        // Upstream hides the particles of the effects a heart gives, but not of absorption.
+        let shows: bool = t.effect == content.id_hash_full("minecraft:absorption")
+        let _: bool = marrow.WorldWrite.player_effect(entity(player).bits, t.effect, t.n, t.amount.to_u8(), !shows, shows)
+    } else if t.what == DO_POTION {
+        for i in 0u64..t.effects.len() {
+            let e: marrow.EntityEffect = t.effects[i]
+            let level: u32 = if e.amplifier < 0i32 { 0u32 } else if e.amplifier > 20i32 { 20u32 } else { e.amplifier.to_u32() }
+            if e.effect_hash == content.id_hash_full("minecraft:instant_health") {
+                let _: bool = marrow.WorldWrite.player_heal(player, (4u32 << level).to_f32())
+            } else if e.effect_hash == content.id_hash_full("minecraft:instant_damage") {
+                hurt(entity(player), "minecraft:magic", (6u32 << level).to_f32())
+            } else {
+                let _: bool = marrow.WorldWrite.player_effect(entity(player).bits, e.effect_hash, e.duration_ticks, level.to_u8(), false, true)
+            }
+        }
+    }
+}
+
+/// Does what waits. It runs without the state lease, because damage brings hooks of this mod
+/// back, also for another player with hearts.
+pub fn run_todo() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Data } {
+    let waiting: Vec<Todo> = Vec.new<Todo>()
+    let rng: u64 = 1u64
+    if claim() is .Some(found) {
+        let lease: marrow.StateLease<std.Box<Server>> = move found
+        let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+        waiting = std.mem.replace<Vec<Todo>>(mut v[0u64].todo, Vec.new<Todo>())
+        if waiting.len() != 0u64 { rng = (dice(mut v[0u64].rng, 0u64) ^ v[0u64].rng) | 1u64 }
+        marrow.state_release<std.Box<Server>>(move lease)
+    }
+    if waiting.len() == 0u64 { return }
+    let vexes: Vec<Vex> = Vec.new<Vex>()
+    for i in 0u64..waiting.len() {
+        let what: u8 = waiting[i].what
+        let .Some(vitals) = marrow.WorldRead.player_vitals(waiting[i].player) else { continue }
+        // What broke in a killing hit still hurts others, but gives the dead nothing.
+        let own: bool = what == DO_HEAL || what == DO_DAMAGE || what == DO_EAT || what == DO_CLEANSE || what == DO_EFFECT
+            || what == DO_POTION
+        if own && (vitals.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { continue }
+        run_one(mut rng, mut vexes, waiting[i])
+    }
+    if vexes.len() == 0u64 { return }
+    if claim() is .Some(found) {
+        let lease: marrow.StateLease<std.Box<Server>> = move found
+        let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+        for i in 0u64..vexes.len() { v[0u64].vexes.push(vexes[i]) }
+        marrow.state_release<std.Box<Server>>(move lease)
+    }
+}
+
+// Upstream's cloud is an area effect cloud: it waits a second, grows from 2 to 7 blocks for
+// 150 ticks, looks every 5 ticks and hits each one at most once a second.
+priv const CLOUD_WAIT: u32 = 20u32
+priv const CLOUD_LIFE: u32 = 170u32
+
+// A dragon's breath cloud that spares its owner: 6 magic damage.
+priv fn tick_clouds(mut s: Server) -> Vec<ai.EntityId> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let hit: Vec<ai.EntityId> = Vec.new<ai.EntityId>()
+    let i: u64 = s.clouds.len()
+    while i > 0u64 {
+        i -= 1u64
+        s.clouds[i].age += 1u32
+        let age: u32 = s.clouds[i].age
+        if age >= CLOUD_LIFE {
+            let _: bool = try { let _gone = s.clouds.swap_remove(i)?; true } catch { std.NotFound { .. } => false }
+            continue
+        }
+        let dim: i32 = s.clouds[i].dim
+        let pos: marrow.Vec3d = s.clouds[i].pos
+        let grown: u32 = if age < CLOUD_WAIT { 0u32 } else { age - CLOUD_WAIT + 1u32 }
+        let radius: f64 = 2.0f64 + 5.0f64 * grown.to_f64() / 150.0f64
+        if age % 4u32 == 0u32 {
+            let delta: marrow.Vec3d = marrow.Vec3d { x: radius * 0.5f64, y: 0.1f64, z: radius * 0.5f64 }
+            let _: bool = marrow.WorldWrite.spawn_particle(dim, content.id_hash_full("minecraft:dragon_breath"), pos, delta, 0.0f32, (radius * radius).to_u32(), 0u64, 0u32)
+        }
+        if age < CLOUD_WAIT || age % 5u32 != 0u32 { continue }
+        let found: [ai.EntityId; 128] = [ai.ENTITY_NULL; 128]
+        let low: marrow.Vec3d = marrow.Vec3d { x: pos.x - radius, y: pos.y, z: pos.z - radius }
+        let top: marrow.Vec3d = marrow.Vec3d { x: pos.x + radius, y: pos.y + 0.5f64, z: pos.z + radius }
+        let n: u32 = marrow.WorldRead.entity_query_box(dim, low, top, mut found)
+        let owner: ai.EntityId = entity(s.clouds[i].owner)
+        for k in 0u64..(if n > 128u32 { 128u64 } else { n.to_u64() }) {
+            if found[k].bits == owner.bits { continue }
+            let .Some(d) = marrow.WorldRead.entity_details(found[k]) else { continue }
+            let dx: f64 = d.pos.x - pos.x
+            let dz: f64 = d.pos.z - pos.z
+            if (d.flags & marrow.ED_FLAG_LIVING) == 0u32 || dx * dx + dz * dz > radius * radius { continue }
+            let due: bool = true
+            let known: bool = false
+            for j in 0u64..s.clouds[i].hit.len() {
+                if s.clouds[i].hit[j].0 != found[k].bits { continue }
+                known = true
+                due = age >= s.clouds[i].hit[j].1
+                if due { s.clouds[i].hit[j] = (found[k].bits, age + 20u32) }
+            }
+            if !due { continue }
+            if !known { s.clouds[i].hit.push((found[k].bits, age + 20u32)) }
+            hit.push(found[k])
+        }
+    }
+    move hit
+}
+
+// A player in creative or spectator.
+priv fn untouchable(who: ai.EntityId) -> bool needs { marrow.WorldRead } {
+    let .Some(player) = marrow.entity_network_id(who) else { return false }
+    let .Some(vitals) = marrow.WorldRead.player_vitals(player) else { return false }
+    vitals.game_mode == marrow.GAME_MODE_CREATIVE || vitals.game_mode == marrow.GAME_MODE_SPECTATOR
+}
+
+// Vexes go for whatever is near them except their owner.
+priv fn tick_vexes(mut s: Server) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i: u64 = s.vexes.len()
+    let vex_type: u64 = content.id_hash_full("minecraft:vex")
+    while i > 0u64 {
+        i -= 1u64
+        s.vexes[i].left -= 1u32
+        let v: Vex = s.vexes[i]
+        if v.left == 0u32 {
+            let _: bool = try { let _gone = s.vexes.swap_remove(i)?; true } catch { std.NotFound { .. } => false }
+            continue
+        }
+        if v.left % 10u32 != 0u32 { continue }
+        let .Some(me) = marrow.WorldRead.entity_details(v.id) else { continue }
+        if marrow.WorldRead.entity_target(v.id).bits != 0u64 { continue }
+        let found: [ai.EntityId; 128] = [ai.ENTITY_NULL; 128]
+        let n: u64 = around(me.pos, 16.0f64, 8.0f64, v.dim, mut found)
+        let prey: ai.EntityId = ai.ENTITY_NULL
+        let best: f64 = 0.0f64
+        for k in 0u64..n {
+            if found[k].bits == entity(v.owner).bits || untouchable(found[k]) { continue }
+            let .Some(d) = marrow.WorldRead.entity_details(found[k]) else { continue }
+            if (d.flags & marrow.ED_FLAG_LIVING) == 0u32 || d.type_hash == vex_type || d.health <= 0.0f32 { continue }
+            if d.type_hash == content.id_hash_full("minecraft:armor_stand") { continue }
+            let dx: f64 = d.pos.x - me.pos.x
+            let dy: f64 = d.pos.y - me.pos.y
+            let dz: f64 = d.pos.z - me.pos.z
+            let far: f64 = dx * dx + dy * dy + dz * dz
+            if prey.bits == 0u64 || far < best {
+                prey = found[k]
+                best = far
+            }
+        }
+        if prey.bits != 0u64 { let _: bool = marrow.WorldWrite.entity_set_target(v.id, prey, ai.ENTITY_NULL, 0u32) }
+    }
+}
+
+// Upstream: the spell takes 40 ticks, and the next one may start 140 ticks after this one began.
+priv const CONVERT_REST: u32 = 140u32
+
+// Evokers that are not fighting turn a single blank heart near them into an evoking heart.
+priv fn look_for_evokers(mut s: Server, player: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let dim: i32 = marrow.WorldRead.player_dim(player)
+    let found: [ai.EntityId; 256] = [ai.ENTITY_NULL; 256]
+    let n: u64 = around(marrow.WorldRead.player_pos(player), 32.0f64, 16.0f64, dim, mut found)
+    let evoker: u64 = content.id_hash_full("minecraft:evoker")
+    let blank: u64 = item_id("blank_heart_aspect")
+    for i in 0u64..n {
+        let .Some(mob) = marrow.WorldRead.entity_details(found[i]) else { continue }
+        if mob.type_hash != evoker || mob.health <= 0.0f32 || marrow.WorldRead.entity_target(found[i]).bits != 0u64 { continue }
+        let busy: bool = false
+        for k in 0u64..s.converts.len() {
+            if s.converts[k].evoker.bits == found[i].bits { busy = true }
+        }
+        if busy { continue }
+        for j in 0u64..n {
+            let stack: marrow.StackHandle = marrow.WorldRead.entity_item(found[j], 0u8)
+            if marrow.stack_handle_is_empty(stack) || stack.key.bits != blank || stack.amount != 1i64 { continue }
+            let .Some(item) = marrow.WorldRead.entity_details(found[j]) else { continue }
+            if item.type_hash != content.id_hash_full("minecraft:item") { continue }
+            if std.f64.abs(item.pos.x - mob.pos.x) > 16.0f64 || std.f64.abs(item.pos.y - mob.pos.y) > 4.0f64
+                || std.f64.abs(item.pos.z - mob.pos.z) > 16.0f64 { continue }
+            s.converts.push(Convert { item: found[j], evoker: found[i], dim, left: CONVERT_REST })
+            sound(dim, mob.pos, "minecraft:entity.evoker.prepare_wololo", 1.0f32, 1.0f32)
+            break
+        }
+    }
+}
+
+priv fn tick_converts(mut s: Server) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i: u64 = s.converts.len()
+    while i > 0u64 {
+        i -= 1u64
+        s.converts[i].left -= 1u32
+        let c: Convert = s.converts[i]
+        if c.left == 0u32 {
+            let _: bool = try { let _done = s.converts.swap_remove(i)?; true } catch { std.NotFound { .. } => false }
+            continue
+        }
+        if c.left != CONVERT_REST - 40u32 { continue }
+        let .Some(mob) = marrow.WorldRead.entity_details(c.evoker) else { continue }
+        let .Some(item) = marrow.WorldRead.entity_details(c.item) else { continue }
+        let stack: marrow.StackHandle = marrow.WorldRead.entity_item(c.item, 0u8)
+        if mob.health <= 0.0f32 || marrow.stack_handle_is_empty(stack) || stack.key.bits != item_id("blank_heart_aspect")
+            || stack.amount != 1i64 { continue }
+        if marrow.stack_handle_is_empty(marrow.WorldWrite.entity_item_take(c.item, 1u32)) { continue }
+        drop_one(c.dim, item.pos, item_id(heart_path(EVOKING)))
+        particles(c.dim, "minecraft:poof", item.pos, 0.35f64, 0.02f32, 20u32)
+        sound(c.dim, mob.pos, "minecraft:entity.evoker.cast_spell", 1.0f32, 1.0f32)
+    }
+}
+
+pub fn drop_one(dim: i32, at: marrow.Vec3d, item: u64) needs { marrow.WorldWrite } {
+    let stack: marrow.StackHandle = marrow.StackHandle { key: resource.key_from_bits(item), amount: 1i64, aux_val: 0u64 }
+    let _: bool = marrow.WorldWrite.drop_item_ex(dim, at, marrow.Vec3d { x: 0.0f64, y: 0.2f64, z: 0.0f64 }, stack, 40i32)
+}
+
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Data, marrow.Save } {
+    run_todo()
+    let burned: Vec<ai.EntityId> = Vec.new<ai.EntityId>()
+    if claim() is .Some(found) {
+        let lease: marrow.StateLease<std.Box<Server>> = move found
+        let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+        load(mut v[0u64])
+        v[0u64].tick += 1u64
+        v[0u64].savers.clear()
+        let ids: [u32; 256] = [0u32; 256]
+        let total: u32 = marrow.WorldRead.player_list(mut ids)
+        let n: u64 = if total > 256u32 { 256u64 } else { total.to_u64() }
+        for i in 0u64..v[0u64].live.len() { v[0u64].live[i].seen = false }
+        for i in 0u64..n {
+            let live: u64 = live_at(mut v[0u64], ids[i])
+            v[0u64].live[live].seen = true
+            tick_player(mut v[0u64], live)
+            if v[0u64].tick % 40u64 == 0u64 { look_for_evokers(mut v[0u64], ids[i]) }
+        }
+        let i: u64 = v[0u64].live.len()
+        while i > 0u64 {
+            i -= 1u64
+            if !v[0u64].live[i].seen {
+                let _: bool = try { let _left = v[0u64].live.swap_remove(i)?; true } catch { std.NotFound { .. } => false }
+            }
+        }
+        burned = tick_clouds(mut v[0u64])
+        tick_vexes(mut v[0u64])
+        tick_converts(mut v[0u64])
+        marrow.state_release<std.Box<Server>>(move lease)
+    }
+    for i in 0u64..burned.len() {
+        hurt(burned[i], "minecraft:magic", 6.0f32)
+    }
+}
+
+// Right click with one of the items: may it be used at all, and a potion goes into a potion heart.
+priv fn start_use(mut s: Server, ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let potion: bool = ev.item_hash == content.id_hash_full("minecraft:potion")
+    let kind: Option<u8> = kind_of(ev.item_hash)
+    let void_item: bool = ev.item_hash == item_id("void_heart_aspect")
+    if !potion && kind.is_none() && !void_item { return }
+    let at: Option<u64> = owner_of(mut s, ev.player_id, true)
+    let .Some(k) = at else {
+        // Hearts that cannot be saved are not eaten.
+        if !potion { marrow.Core.cancel_event() }
+        return
+    }
+    let .Some(vitals) = marrow.WorldRead.player_vitals(ev.player_id) else { return }
+    let cap: u64 = capacity(vitals.max_health)
+    let n: u64 = s.owners[k].hearts.len()
+    if kind.is_some() {
+        if n >= cap { marrow.Core.cancel_event() }
+        return
+    }
+    if void_item {
+        if n == 0u64 { marrow.Core.cancel_event() }
+        return
+    }
+    for i in 0u64..(if n < cap { n } else { cap }) {
+        if s.owners[k].hearts[i].kind != POTION || s.owners[k].hearts[i].effects.len() != 0u64 { continue }
+        let found: [marrow.EntityEffect; 16] = [marrow.EntityEffect { effect_hash: 0u64, amplifier: 0i32, duration_ticks: 0i32, flags: 0u32 }; 16]
+        let meta: u32 = marrow.event_item_meta_id(ev)
+        let count: u32 = marrow.WorldRead.item_potion_effects(ev.item_hash, meta, mut found)
+        if count == 0u32 { return }
+        let slot: u16 = if ev.hand == 0u8 { marrow.WorldRead.player_selected_slot(ev.player_id.to_u64()).to_u16() } else { 40u16 }
+        if (ev.flags & marrow.EV_FLAG_CREATIVE) == 0u32 {
+            let taken: marrow.TransferResult = marrow.WorldWrite.player_inventory_transfer(ev.player_id, slot, ev.item_hash, meta, -1i64, 0u16, false)
+            if taken.moved == 0i64 { return }
+            let _: bool = marrow.WorldWrite.player_give(ev.player_id, content.id_hash_full("minecraft:glass_bottle"), 0u32, 1u32)
+        }
+        for e in 0u64..(if count > 16u32 { 16u64 } else { count.to_u64() }) { s.owners[k].hearts[i].effects.push(found[e]) }
+        s.dirty = true
+        sound(marrow.WorldRead.player_dim(ev.player_id), marrow.WorldRead.player_pos(ev.player_id), "minecraft:item.bottle.empty", 1.0f32, 1.0f32)
+        marrow.Core.cancel_event()
+        return
+    }
+}
+
+// The item has been eaten.
+priv fn finish_use(mut s: Server, ev: marrow.EventContext) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    let kind: Option<u8> = kind_of(ev.item_hash)
+    let void_item: bool = ev.item_hash == item_id("void_heart_aspect")
+    let broken: bool = ev.item_hash == item_id("broken_heart")
+    if kind.is_none() && !void_item && !broken { return }
+    let creative: bool = (ev.flags & marrow.EV_FLAG_CREATIVE) != 0u32
+    let .Some(vitals) = marrow.WorldRead.player_vitals(ev.player_id) else { return }
+    let cap: u64 = capacity(vitals.max_health)
+    let at: Option<u64> = owner_of(mut s, ev.player_id, true)
+    let used: bool = if at is .Some(k) {
+        if kind is .Some(new) {
+            if s.owners[k].hearts.len() < cap {
+                s.owners[k].hearts.push(new_heart(new))
+                heart_puff(ev.player_id, false)
+                true
+            } else {
+                false
+            }
+        } else if broken {
+            let dim: i32 = marrow.WorldRead.player_dim(ev.player_id)
+            let pos: marrow.Vec3d = marrow.WorldRead.player_pos(ev.player_id)
+            for i in 0u64..s.owners[k].hearts.len() {
+                drop_one(dim, raise(pos, 1.0f64), item_id(heart_path(s.owners[k].hearts[i].kind)))
+                armor_off(mut s, ev.player_id, i)
+            }
+            s.owners[k].hearts.clear()
+            later_amount(mut s, DO_DAMAGE, ev.player_id, 15.0f32)
+            true
+        } else if s.owners[k].hearts.len() > 0u64 {
+            let last: u64 = s.owners[k].hearts.len() - 1u64
+            armor_off(mut s, ev.player_id, last)
+            let _: bool = try { let _gone = s.owners[k].hearts.swap_remove(last)?; true } catch { std.NotFound { .. } => false }
+            let left: u64 = if last < cap { last } else { cap }
+            let damage: f32 = vitals.health + 1.0f32 - ((left + 1u64) * 2u64).to_f32()
+            if damage > 0.0f32 { later_amount(mut s, DO_DAMAGE, ev.player_id, damage) }
+            heart_puff(ev.player_id, true)
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if used {
+        s.dirty = true
+    } else if !creative {
+        // The room went while the player was eating: the item comes back.
+        let _: bool = marrow.WorldWrite.player_give(ev.player_id, ev.item_hash, marrow.event_item_meta_id(ev), 1u32)
+    }
+}
+
+pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let finished: bool = (ev.flags & marrow.EV_FLAG_ITEM_FINISH_USE) != 0u32
+    if ev.player_id == 0u32 || (!finished && !marrow.event_is_plain_item_use(ev)) { return }
+    if claim() is .Some(found) {
+        let lease: marrow.StateLease<std.Box<Server>> = move found
+        let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+        if finished { finish_use(mut v[0u64], ev) } else { start_use(mut v[0u64], ev) }
+        marrow.state_release<std.Box<Server>>(move lease)
+    }
+}
+
+priv fn is_monster(type_hash: u64) -> bool needs { marrow.Data, marrow.WorldRead } {
+    let none: [u8; 1] = [0u8]
+    let need: i64 = marrow.Data.registry_ids(content.id_hash_full("minecraft:entity_type"), mut none[0u64..0u64])
+    if need <= 0i64 || need > 1_000_000i64 { return false }
+    let names: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    if marrow.Data.registry_ids(content.id_hash_full("minecraft:entity_type"), mut names.view_of_mut()) != need { return false }
+    let count: i64 = marrow.Data.entity_type_categories(mut none[0u64..0u64])
+    if count <= 0i64 || count > 100_000i64 { return false }
+    let cats: Vec<u8> = Vec.filled<u8>(count.to_u64(), 0u8)
+    if marrow.Data.entity_type_categories(mut cats.view_of_mut()) != count { return false }
+    let start: u64 = 0u64
+    let line: u64 = 0u64
+    for i in 0u64..names.len() {
+        if names[i] != '\n' { continue }
+        if std.hash.xxh64(names.view_of()[start..i], 0u64) == type_hash {
+            return line < cats.len() && (cats[line] & 0x0Fu8) == marrow.MOB_CAT_MONSTER
+        }
+        start = i + 1u64
+        line += 1u64
+    }
+    false
+}
+
+priv fn add_drop(item: u64, meta: u32) -> bool needs { marrow.WorldWrite } {
+    let edit: marrow.LootEdit = marrow.LootEdit { op: marrow.LOOT_EDIT_ADD, count: 1u32, meta_id: meta, flags: 0u32, a_hash: item, b_hash: 0u64 }
+    marrow.WorldWrite.loot_edit(edit)
+}
+
+// A monster with Heartbleed that a player killed leaves a blank heart half of the time.
+priv fn heartbleed_drop(mut s: Server, info: marrow.LootContextInfo) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let .Some(who) = marrow.WorldWrite.loot_entities() else { return }
+    if who.this_entity.bits == 0u64 || who.this_entity.bits == s.rolled || who.last_damage_player.bits == 0u64 { return }
+    // Loot of a living mob (shearing, trading) is not a death.
+    if marrow.WorldRead.entity_details(who.this_entity) is .Some(d) && d.health > 0.0f32 { return }
+    let effects: [marrow.EntityEffect; 32] = [marrow.EntityEffect { effect_hash: 0u64, amplifier: 0i32, duration_ticks: 0i32, flags: 0u32 }; 32]
+    let n: u32 = marrow.WorldRead.entity_effects(who.this_entity, mut effects)
+    let bleeds: u64 = content.id_hash_full("victus:heartbleed")
+    let found: bool = false
+    for i in 0u64..(if n > 32u32 { 32u64 } else { n.to_u64() }) {
+        if effects[i].effect_hash == bleeds { found = true }
+    }
+    if !found || !is_monster(info.entity_type_hash) { return }
+    s.rolled = who.this_entity.bits
+    if dice(mut s.rng, 2u64) == 0u64 { let _: bool = add_drop(item_id("blank_heart_aspect"), 0u32) }
+}
+
+pub fn on_loot_modify() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let .Some(info) = marrow.WorldWrite.loot_info() else { return }
+    let treasure: bool = info.table_hash == content.id_hash_full("minecraft:chests/buried_treasure")
+    let dungeon: bool = info.table_hash == content.id_hash_full("minecraft:chests/simple_dungeon")
+        || info.table_hash == content.id_hash_full("minecraft:chests/abandoned_mineshaft")
+    let mob: bool = (info.flags & marrow.LOOT_FLAG_HAS_ENTITY) != 0u32 && info.block_hash == 0u64
+    if !treasure && !dungeon && !mob { return }
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    if treasure {
+        if dice(mut v[0u64].rng, 4u64) < 3u64 { let _: bool = add_drop(item_id("broken_heart"), 0u32) }
+    } else if dungeon {
+        if dice(mut v[0u64].rng, 5u64) < 3u64 {
+            let meta: u32 = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_COMPONENTS,
+                "{\"minecraft:potion_contents\":{potion:\"victus:heartbleed\"}}")
+            if meta != 0xFFFF_FFFFu32 { let _: bool = add_drop(content.id_hash_full("minecraft:splash_potion"), meta) }
+        }
+    } else {
+        heartbleed_drop(mut v[0u64], info)
+    }
+}
+
+/// A blank heart that burns leaves a void heart, which does not burn.
+pub fn on_item_lost(ev: marrow.ItemLostEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if ev.reason != marrow.ITEM_LOST_DAMAGE || ev.item_hash != item_id("blank_heart_aspect") { return }
+    let state: u32 = marrow.WorldRead.get_block(ev.dim, std.f64.floor(ev.x).to_i32(), std.f64.floor(ev.y).to_i32(), std.f64.floor(ev.z).to_i32())
+    let name: [u8; 128] = [0u8; 128]
+    let n: i64 = marrow.WorldRead.block_state_name(state, mut name)
+    if n <= 0i64 || n > 128i64 { return }
+    let end: u64 = 0u64
+    while end < n.to_u64() && name[end] != '[' { end += 1u64 }
+    let block: u64 = std.hash.xxh64(name[0u64..end], 0u64)
+    if block != content.id_hash_full("minecraft:fire") && block != content.id_hash_full("minecraft:soul_fire")
+        && block != content.id_hash_full("minecraft:lava") && block != content.id_hash_full("minecraft:lava_cauldron") { return }
+    let at: marrow.Vec3d = marrow.Vec3d { x: ev.x, y: ev.y, z: ev.z }
+    sound(ev.dim, at, "minecraft:block.fire.extinguish", 1.0f32, 1.0f32)
+    drop_one(ev.dim, at, item_id("void_heart_aspect"))
+}
+
+/// An experience orb mends the owner of charged lapis hearts before it gives experience:
+/// 3 points for each health, one heart after the other, as far as the orb and the damage go.
+pub fn on_xp_orb() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(ev) = marrow.WorldRead.xp_orb_event() else { return }
+    // Touching comes every tick. The orb is only taken once the player's wait is over.
+    if ev.kind != marrow.XP_ORB_EV_PICKUP || ev.orb_value < 3i32 || ev.player_id == 0u32 || ev.player_xp_delay > 0i32 { return }
+    if (ev.flags & marrow.XP_ORB_FLAG_PLAYER_SPECTATOR) != 0u32 { return }
+    let .Some(vitals) = marrow.WorldRead.player_vitals(ev.player_id) else { return }
+    let missing: f32 = vitals.max_health - vitals.health
+    if missing < 1.0f32 { return }
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    let .Some(k) = owner_of(mut v[0u64], ev.player_id, false) else { return }
+    let cap: u64 = capacity(vitals.max_health)
+    let value: i32 = ev.orb_value
+    let acting: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..v[0u64].owners[k].hearts.len() {
+        if i == cap || value < 3i32 || missing - acting.len().to_f32() < 1.0f32 { break }
+        if v[0u64].owners[k].hearts[i].kind != LAPIS || v[0u64].owners[k].hearts[i].cool != -1i32 { continue }
+        value -= 3i32
+        acting.push(i)
+    }
+    if acting.len() == 0u64 { return }
+    if ev.orb_count > 1i32 {
+        // A merged orb is taken `orb_count` times and only this time is smaller, so the mod
+        // does this pickup itself.
+        if !marrow.WorldWrite.xp_orb_set(ev.orb_id, ev.orb_value, ev.orb_count - 1i32, 0i32, marrow.XP_ORB_SET_COUNT) { return }
+        marrow.Core.cancel_event()
+        if value > 0i32 {
+            let rest: [marrow.XpAbsorbBucket; 1] = [marrow.XpAbsorbBucket { value, count: 1u64 }]
+            let _: bool = marrow.WorldWrite.player_absorb_xp_batch(ev.player_id, rest, 0u64)
+        }
+        let _: bool = marrow.WorldWrite.player_set_xp_delay(ev.player_id, 2i32)
+        let _: bool = marrow.WorldWrite.player_take_entity(ev.player_id, ev.orb_id, 1i32)
+    } else if !marrow.WorldWrite.xp_orb_set(ev.orb_id, value, 0i32, 0i32, marrow.XP_ORB_SET_VALUE) {
+        return
+    }
+    for i in 0u64..acting.len() { v[0u64].owners[k].hearts[acting[i]].cool = recharge_ticks(LAPIS) }
+    v[0u64].dirty = true
+    let _: bool = marrow.WorldWrite.player_heal(ev.player_id, acting.len().to_f32())
+}
+
+/// A client that changed worlds forgot the hearts: tell it again.
+pub fn on_net_c2s() needs { marrow.Core, marrow.Net } {
+    let buf: [u8; 8] = [0u8; 8]
+    for _ in 0u32..64u32 {
+        let .Some((player, len)) = marrow.Net.recv(channel(), mut buf) else { break }
+        if len != 1u32 || buf[0u64] != PKT_ASK { continue }
+        let .Some(lease) = claim() else { return }
+        defer marrow.state_release<std.Box<Server>>(move lease)
+        let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+        for i in 0u64..v[0u64].live.len() {
+            if v[0u64].live[i].player == player { v[0u64].live[i].sig = 0u64 }
+        }
+    }
+}
+
+pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    marrow.state_drop_server<std.Box<Server>>()
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    load(mut v[0u64])
+    if marrow.WorldRead.world_info(0i32) is .Some(info) {
+        v[0u64].rng = (v[0u64].rng ^ info.game_time.to_u64()) | 1u64
+    }
+}
+
+pub fn on_world_save() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    save(mut v[0u64])
+}

@@ -1,0 +1,15 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "sss",
+    "sus",
+    "sss"
+  ],
+  "key": {
+    "s": "minecraft:sugar",
+    "u": "victus:blank_heart_aspect"
+  },
+  "result": {
+    "id": "victus:sweet_heart_aspect"
+  }
+}

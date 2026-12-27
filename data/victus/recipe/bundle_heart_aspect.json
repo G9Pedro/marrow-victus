@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "gmm",
+    "mum",
+    "mmg"
+  ],
+  "key": {
+    "g": "minecraft:ghast_tear",
+    "u": "victus:blank_heart_aspect",
+    "m": "minecraft:glistering_melon_slice"
+  },
+  "result": {
+    "id": "victus:bundle_heart_aspect"
+  }
+}

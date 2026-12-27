@@ -1,0 +1,869 @@
+namespace victus
+
+priv const PLAYER: u32 = 1u32
+
+priv fn hurtable(health: f32, max_health: f32) -> marrow.PlayerVitals {
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.health = health
+    v.max_health = max_health
+    v.game_mode = marrow.GAME_MODE_SURVIVAL
+    v
+}
+
+priv fn vitals(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, health: f32) {
+    marrow.sim_set_player_vitals(s, PLAYER, .Some(hurtable(health, 20.0f32)))
+}
+
+priv fn world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s = marrow.sim_new()
+    let _ = marrow.sim_add_player(s, PLAYER, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    vitals(s, 20.0f32)
+    provide { marrow.SimHost(s) } {
+        on_init()
+        on_world_load()
+    }
+    s
+}
+
+priv fn close(move s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(s) } { on_shutdown() }
+    marrow.sim_close(move s)
+}
+
+// Puts charged hearts of these kinds into the player, first heart first.
+priv fn give(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, kinds: [u8]) {
+    provide { marrow.SimHost(s) } {
+        if claim() is .Some(found) {
+            let lease: marrow.StateLease<std.Box<Server>> = move found
+            let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+            let .Some(k) = owner_of(mut v[0u64], PLAYER, true) else { assert false; return }
+            for i in 0u64..kinds.len() {
+                let h: Heart = new_heart(kinds[i])
+                h.cool = -1i32
+                v[0u64].owners[k].hearts.push(move h)
+                v[0u64].dirty = true
+            }
+            marrow.state_release<std.Box<Server>>(move lease)
+        }
+    }
+}
+
+// The charge left of each heart of the player.
+priv fn cools(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Vec<i32> {
+    let out: Vec<i32> = Vec.new<i32>()
+    provide { marrow.SimHost(s) } {
+        if claim() is .Some(found) {
+            let lease: marrow.StateLease<std.Box<Server>> = move found
+            let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+            for k in 0u64..v[0u64].owners.len() {
+                for i in 0u64..v[0u64].owners[k].hearts.len() { out.push(v[0u64].owners[k].hearts[i].cool) }
+            }
+            marrow.state_release<std.Box<Server>>(move lease)
+        }
+    }
+    move out
+}
+
+// What waits for the next tick, as (what, amount).
+priv fn waiting(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Vec<(u8, f32)> {
+    let out: Vec<(u8, f32)> = Vec.new<(u8, f32)>()
+    provide { marrow.SimHost(s) } {
+        if claim() is .Some(found) {
+            let lease: marrow.StateLease<std.Box<Server>> = move found
+            let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+            for i in 0u64..v[0u64].todo.len() { out.push((v[0u64].todo[i].what, v[0u64].todo[i].amount)) }
+            marrow.state_release<std.Box<Server>>(move lease)
+        }
+    }
+    move out
+}
+
+priv fn hit(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, before: f32, damage: f32, kind: str) {
+    let ev: marrow.LivingDamagedEvent = marrow.LivingDamagedEvent {
+        flags: 0u32, dim: 0i32, victim: marrow.player_entity(PLAYER), attacker: ai.ENTITY_NULL,
+        direct_entity: ai.ENTITY_NULL, damage_type_hash: content.id_hash_full(kind), weapon_hash: 0u64,
+        damage, post_mitigation: damage, health_before: before
+    }
+    provide { marrow.SimHost(s) } { on_living_damaged(ev) }
+}
+
+// The game's last question before a death. Returns whether the death was stopped.
+priv fn totem_check(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, kind: u8) -> bool {
+    let ev: marrow.LivingDeathEvent = marrow.LivingDeathEvent {
+        kind, flags: marrow.LIVING_DEATH_FLAG_IS_PLAYER, dim: 0i32, from_dim: 0i32, player_id: PLAYER,
+        old_player_id: PLAYER, entity_id: marrow.player_entity(PLAYER), attacker_id: ai.ENTITY_NULL,
+        direct_id: ai.ENTITY_NULL, damage_type_hash: 0u64, entity_type_hash: content.id_hash_full("minecraft:player"),
+        pos: marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    }
+    marrow.sim_set_living_death_event(s, .Some(ev))
+    marrow.sim_set_event_cancelled(s, false)
+    provide { marrow.SimHost(s) } { on_living_death() }
+    marrow.sim_event_cancelled(s)
+}
+
+// A right click with an item, or the end of eating it. Returns whether the use was refused.
+priv fn use_item(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, path: str, finished: bool) -> bool {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = 35u16
+    ev.player_id = PLAYER
+    ev.item_hash = item_id(path)
+    ev.flags = if finished { marrow.EV_FLAG_ITEM_FINISH_USE } else { 0u32 }
+    marrow.sim_set_event_context(s, ev)
+    marrow.sim_set_event_cancelled(s, false)
+    provide { marrow.SimHost(s) } { on_item_action() }
+    marrow.sim_event_cancelled(s)
+}
+
+priv fn ticks(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, n: u32) {
+    for _ in 0u32..n {
+        provide { marrow.SimHost(s) } { on_server_tick() }
+    }
+}
+
+test "capacity is half the maximum health and the broken heart is the one at the new health" {
+    assert capacity(20.0f32) == 10u64 && capacity(21.0f32) == 10u64 && capacity(1.0f32) == 0u64
+    assert capacity(100000.0f32) == MAX_HEARTS
+    // Upstream: ceil((health + 1) / 2) - 1.
+    assert affected_index(0.0f32) == 0u64 && affected_index(1.0f32) == 0u64
+    assert affected_index(2.0f32) == 1u64 && affected_index(19.0f32) == 9u64
+}
+
+test "a new heart starts empty and fills seven pixels as it charges" {
+    let h: Heart = new_heart(BUNDLE)
+    assert h.cool == 100i32 && bar_width(h.kind, h.cool, false) == 0u8
+    assert bar_width(BUNDLE, 50i32, false) == 4u8 && bar_width(BUNDLE, -1i32, false) == 7u8
+    for _ in 0u32..100u32 { assert !charge(mut h, 1i32) || h.cool == -1i32 }
+    assert h.cool == 0i32 && charge(mut h, 1i32) && h.cool == -1i32
+    // A totem heart that ate a totem charges much faster.
+    assert duration(TOTEM, false) == 3000i32 && duration(TOTEM, true) == 200i32
+}
+
+test "eating adds a heart, and a full player cannot start" {
+    let s = world()
+    defer close(move s)
+    for _ in 0u32..10u32 {
+        assert !use_item(s, "bundle_heart_aspect", false)
+        assert !use_item(s, "bundle_heart_aspect", true)
+    }
+    assert cools(s).len() == 10u64
+    assert use_item(s, "bundle_heart_aspect", false)
+    assert marrow.sim_player_give_drops(s).len() == 0u64
+}
+
+test "a heart there is no room for when eating ends comes back" {
+    let s = world()
+    defer close(move s)
+    marrow.sim_set_player_vitals(s, PLAYER, .Some(hurtable(2.0f32, 2.0f32)))
+    let _ = use_item(s, "bundle_heart_aspect", true)
+    let _ = use_item(s, "bundle_heart_aspect", true)
+    assert cools(s).len() == 1u64
+    let back: u32 = 0u32
+    provide { marrow.SimHost(s) } {
+        for slot in 0u16..36u16 {
+            if marrow.WorldRead.player_slot_get(PLAYER, slot).key.bits == item_id("bundle_heart_aspect") { back += 1u32 }
+        }
+    }
+    assert back == 1u32
+}
+
+test "a hit breaks the heart at the new health and every one above it, once" {
+    let s = world()
+    defer close(move s)
+    give(s, [BUNDLE, SWEET, BUNDLE, SWEET])
+    // 8 health, 3 damage: 5 left, hearts from the third on break.
+    hit(s, 8.0f32, 3.0f32, "minecraft:generic")
+    let after: Vec<i32> = cools(s)
+    assert after[0u64] == -1i32 && after[1u64] == -1i32 && after[2u64] == 100i32 && after[3u64] == 50i32
+    // The bundle heart heals 4, the sweet one gives speed.
+    let todo: Vec<(u8, f32)> = waiting(s)
+    assert todo.len() == 2u64 && todo[0u64].0 == DO_EFFECT && todo[1u64].0 == DO_HEAL && todo[1u64].1 == 4.0f32
+    // A second hit finds them empty.
+    hit(s, 5.0f32, 0.5f32, "minecraft:generic")
+    assert waiting(s).len() == 2u64
+    hit(s, 5.0f32, 0.0f32, "minecraft:generic")
+    assert cools(s)[1u64] == -1i32
+}
+
+test "a totem heart stops one death, and not again while it charges" {
+    let s = world()
+    defer close(move s)
+    give(s, [TOTEM])
+    hit(s, 6.0f32, 40.0f32, "minecraft:generic")
+    assert totem_check(s, marrow.LIVING_DEATH_EV_TOTEM_CHECK)
+    assert !totem_check(s, marrow.LIVING_DEATH_EV_TOTEM_CHECK)
+    assert cools(s)[0u64] == 3000i32
+    hit(s, 5.0f32, 40.0f32, "minecraft:generic")
+    assert !totem_check(s, marrow.LIVING_DEATH_EV_TOTEM_CHECK)
+}
+
+test "a light heart undoes a fall, also a deadly one, and nothing else" {
+    let s = world()
+    defer close(move s)
+    give(s, [LIGHT])
+    hit(s, 20.0f32, 19.0f32, "minecraft:generic")
+    assert waiting(s).len() == 0u64 && cools(s)[0u64] == 1200i32
+    give(s, [LIGHT])
+    hit(s, 20.0f32, 19.0f32, "minecraft:fall")
+    // The second heart is above the one health left, so it breaks too and gives the 19 back.
+    let todo: Vec<(u8, f32)> = waiting(s)
+    assert todo.len() == 1u64 && todo[0u64].0 == DO_HEAL && todo[0u64].1 == 19.0f32
+    // Both are empty now.
+    hit(s, 1.0f32, 9.0f32, "minecraft:fall")
+    assert !totem_check(s, marrow.LIVING_DEATH_EV_TOTEM_CHECK)
+    let fresh = world()
+    defer close(move fresh)
+    give(fresh, [LIGHT])
+    hit(fresh, 7.0f32, 30.0f32, "minecraft:fall")
+    assert totem_check(fresh, marrow.LIVING_DEATH_EV_TOTEM_CHECK)
+    // Upstream sets the health to the damage here, so 30 would fill all of it.
+    assert std.sync.Shared.with_mutex<marrow.SimState, f32>(fresh, |mut st: marrow.SimState| -> f32 { st.players[0u64].hp }) == 7.0f32
+}
+
+test "an emerald heart fills the hearts above it by a fifth" {
+    let s = world()
+    defer close(move s)
+    give(s, [EMERALD, LAPIS, BUNDLE])
+    hit(s, 6.0f32, 6.0f32, "minecraft:generic")
+    let after: Vec<i32> = cools(s)
+    // The bundle broke before the emerald did: 100 less a fifth.
+    assert after[2u64] == 80i32 && after[1u64] == 16i32 && after[0u64] == 40i32
+}
+
+test "hearts charge only as far as health reaches, one after another" {
+    let s = world()
+    defer close(move s)
+    let _ = use_item(s, "lapis_heart_aspect", true)
+    let _ = use_item(s, "lapis_heart_aspect", true)
+    vitals(s, 1.0f32)
+    ticks(s, 5u32)
+    assert cools(s)[0u64] == 20i32
+    vitals(s, 20.0f32)
+    ticks(s, 5u32)
+    assert cools(s)[0u64] == 15i32 && cools(s)[1u64] == 20i32
+    ticks(s, 16u32)
+    assert cools(s)[0u64] == -1i32 && cools(s)[1u64] == 19i32
+}
+
+test "diamond armour comes off with the heart that gave it" {
+    let s = world()
+    defer close(move s)
+    give(s, [DIAMOND, DIAMOND])
+    ticks(s, 1u32)
+    assert armor_mask(s) == 3u64
+    let _ = use_item(s, "void_heart_aspect", true)
+    // Upstream leaves the armour of a removed heart on the player.
+    assert armor_mask(s) == 1u64 && cools(s).len() == 1u64
+    hit(s, 20.0f32, 20.0f32, "minecraft:generic")
+    assert armor_mask(s) == 0u64
+}
+
+priv fn armor_mask(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    let out: u64 = 0u64
+    provide { marrow.SimHost(s) } {
+        if claim() is .Some(found) {
+            let lease: marrow.StateLease<std.Box<Server>> = move found
+            let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+            for i in 0u64..v[0u64].live.len() { out = v[0u64].live[i].armor }
+            marrow.state_release<std.Box<Server>>(move lease)
+        }
+    }
+    out
+}
+
+test "the void heart removes the last heart and hurts down to its place" {
+    let s = world()
+    defer close(move s)
+    assert use_item(s, "void_heart_aspect", false)
+    give(s, [SWEET, SWEET])
+    assert !use_item(s, "void_heart_aspect", false)
+    let _ = use_item(s, "void_heart_aspect", true)
+    assert cools(s).len() == 1u64
+    let todo: Vec<(u8, f32)> = waiting(s)
+    // 20 health, one heart left: 20 + 1 - 4.
+    assert todo.len() == 1u64 && todo[0u64].0 == DO_DAMAGE && todo[0u64].1 == 17.0f32
+}
+
+test "a broken heart drops every heart and deals 15" {
+    let s = world()
+    defer close(move s)
+    give(s, [SWEET, ICY, CHEESE])
+    let _ = use_item(s, "broken_heart", true)
+    assert cools(s).len() == 0u64
+    assert marrow.sim_dropped_items_ex(s).len() == 3u64
+    let todo: Vec<(u8, f32)> = waiting(s)
+    assert todo.len() == 1u64 && todo[0u64].1 == 15.0f32
+}
+
+test "hearts stay through death, a new body and leaving the world" {
+    let s = world()
+    defer close(move s)
+    give(s, [TOTEM, POTION])
+    assert !totem_check(s, marrow.LIVING_DEATH_EV_RESPAWN)
+    provide { marrow.SimHost(s) } {
+        on_world_save()
+        on_world_load()
+    }
+    assert cools(s).len() == 2u64
+}
+
+test "a save that cannot be read is kept, and nothing is eaten meanwhile" {
+    let s = world()
+    defer close(move s)
+    let junk: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    provide { marrow.SimHost(s) } {
+        assert marrow.Save.save_blob(content.id_hash_full("victus:hearts"), junk)
+        on_world_load()
+    }
+    assert use_item(s, "sweet_heart_aspect", false)
+    provide { marrow.SimHost(s) } {
+        on_world_save()
+        let out: [u8; 16] = [0u8; 16]
+        assert marrow.Save.load_blob(content.id_hash_full("victus:hearts"), mut out) == 4i64
+    }
+}
+
+test "a save keeps the charge, the totem and what a potion heart holds" {
+    let h: Heart = new_heart(POTION)
+    h.effects.push(marrow.EntityEffect { effect_hash: 7u64, amplifier: 1i32, duration_ticks: 900i32, flags: 2u32 })
+    let hearts: Vec<Heart> = Vec.new<Heart>()
+    hearts.push(move h)
+    let owners: Vec<Owner> = Vec.new<Owner>()
+    owners.push(Owner { hi: 1u64, lo: 2u64, hearts: move hearts })
+    let bytes: Vec<u8> = save_bytes(owners)
+    let .Some(back) = read_save(bytes.view_of()) else { assert false; return }
+    assert back.len() == 1u64 && back[0u64].lo == 2u64 && back[0u64].hearts[0u64].cool == 20i32
+    assert back[0u64].hearts[0u64].effects[0u64].duration_ticks == 900i32
+    assert read_save(bytes.view_of()[0u64..bytes.len() - 1u64]).is_none()
+}
+
+priv fn loot(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, table: str) -> u32 {
+    let info: marrow.LootContextInfo = marrow.loot_context_info_empty()
+    info.table_hash = content.id_hash_full(table)
+    let none: [marrow.LootStack; 0] = []
+    marrow.sim_begin_loot_modify(s, info, none)
+    provide { marrow.SimHost(s) } { on_loot_modify() }
+    let out: Vec<marrow.LootStack> = marrow.sim_finish_loot_modify(s)
+    out.len().to_u32()
+}
+
+test "broken hearts and heartbleed potions turn up in upstream's chests and no others" {
+    let s = world()
+    defer close(move s)
+    let treasure: u32 = 0u32
+    let dungeon: u32 = 0u32
+    for _ in 0u32..200u32 {
+        treasure += loot(s, "minecraft:chests/buried_treasure")
+        dungeon += loot(s, "minecraft:chests/simple_dungeon")
+        assert loot(s, "minecraft:chests/end_city_treasure") == 0u32
+    }
+    // 150 and 120 expected.
+    assert treasure > 120u32 && treasure < 180u32 && dungeon > 90u32 && dungeon < 150u32
+}
+
+test "the client is told the hearts that show, and only when a pixel changes" {
+    let s = world()
+    defer close(move s)
+    let _ = use_item(s, "cheese_heart_aspect", true)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| { st.loopback = true })
+    ticks(s, 1u32)
+    let c: Client = Client { hearts: [Shown { kind: 0u8, width: 0u8, ready: false, tint: 0u32 }; 128], count: 0u64, ready: false, world: 0u64 }
+    let messages: u32 = 0u32
+    provide { marrow.SimHost(s) } {
+        let buf: [u8; 64] = [0u8; 64]
+        while marrow.Net.recv(channel(), mut buf) is .Some(got) {
+            receive(mut c, buf[0u64..got.1.to_u64()])
+            messages += 1u32
+        }
+    }
+    assert messages == 1u32 && c.count == 1u64 && c.hearts[0u64].kind == CHEESE && c.hearts[0u64].width == 0u8
+    // 600 ticks over seven pixels: the next one comes after 43.
+    ticks(s, 30u32)
+    provide { marrow.SimHost(s) } {
+        let buf: [u8; 64] = [0u8; 64]
+        assert marrow.Net.recv(channel(), mut buf).is_none()
+    }
+    let short: [u8; 3] = [PKT_HEARTS, 5u8, 0u8]
+    receive(mut c, short)
+    assert c.count == 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lay_out(bars: marrow.HudBarsInfo) -> i32 {
+    let sum: i32 = 0i32
+    for i in 0u64..20u64 {
+        let (x, y) = heart_pos(bars, i)
+        sum += x + y
+    }
+    sum
+}
+
+test "hearts sit where vanilla puts them, with rows, the wave and the shake" {
+    let bars: marrow.HudBarsInfo = marrow.hud_bars_info_default()
+    bars.health_left = 100i32
+    bars.health_top = 200i32
+    bars.health_row_height = 9i32
+    bars.health_max = 40.0f32
+    bars.health = 30i32
+    bars.regen_heart_index = 2i32
+    assert heart_pos(bars, 0u64).0 == 100i32 && heart_pos(bars, 0u64).1 == 200i32
+    assert heart_pos(bars, 2u64).1 == 198i32
+    assert heart_pos(bars, 13u64).0 == 124i32 && heart_pos(bars, 13u64).1 == 191i32
+    bars.health = 3i32
+    bars.gui_ticks = 77i32
+    let shaken: i32 = 0i32
+    for i in 3u64..10u64 {
+        let y: i32 = heart_pos(bars, i).1
+        assert y == 200i32 || y == 201i32
+        shaken += y - 200i32
+    }
+    assert shaken > 0i32
+    assert lay_out(bars) != 0i32
+}
+
+test "a potion goes into an empty potion heart instead of being drunk, and comes out when it breaks" {
+    let s = world()
+    defer close(move s)
+    let potion: u64 = content.id_hash_full("minecraft:potion")
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        let effects: Vec<marrow.EntityEffect> = Vec.new<marrow.EntityEffect>()
+        effects.push(marrow.EntityEffect { effect_hash: content.id_hash_full("minecraft:speed"), amplifier: 1i32, duration_ticks: 900i32, flags: 0u32 })
+        let _ = st.world_ops.industry.potion_effects.insert(marrow.sim_item_meta_key(potion, 0u32), move effects)
+    })
+    give(s, [POTION])
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = 35u16
+    ev.player_id = PLAYER
+    ev.item_hash = potion
+    // In survival with no potion in the hand nothing is taken and nothing is filled.
+    marrow.sim_set_event_context(s, ev)
+    marrow.sim_set_event_cancelled(s, false)
+    provide { marrow.SimHost(s) } { on_item_action() }
+    assert !marrow.sim_event_cancelled(s)
+    ev.flags = marrow.EV_FLAG_CREATIVE
+    marrow.sim_set_event_context(s, ev)
+    provide { marrow.SimHost(s) } { on_item_action() }
+    assert marrow.sim_event_cancelled(s)
+    // The heart is full now, so the next bottle is drunk as usual.
+    marrow.sim_set_event_cancelled(s, false)
+    provide { marrow.SimHost(s) } { on_item_action() }
+    assert !marrow.sim_event_cancelled(s)
+    hit(s, 2.0f32, 2.0f32, "minecraft:generic")
+    let todo: Vec<(u8, f32)> = waiting(s)
+    assert todo.len() == 1u64 && todo[0u64].0 == DO_POTION
+}
+
+// The hearts that act on the world around the player.
+
+priv const HERE: marrow.Vec3d = marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 }
+
+priv fn who(player: u32) -> ai.EntityId { marrow.player_entity(player) }
+
+priv fn details(type_id: str, pos: marrow.Vec3d, health: f32) -> marrow.EntityDetails {
+    let d: marrow.EntityDetails = marrow.entity_details_empty()
+    d.flags = marrow.ED_FLAG_LIVING
+    d.health = health
+    d.max_health = 20.0f32
+    d.type_hash = content.id_hash_full(type_id)
+    d.pos = pos
+    d
+}
+
+priv fn mob(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, type_id: str, x: f64) -> ai.EntityId {
+    let pos: marrow.Vec3d = marrow.Vec3d { x, y: 64.0f64, z: 0.5f64 }
+    let id: ai.EntityId = marrow.sim_add_entity(s, type_id, 0i32, pos, 0.3f32, 1.8f32, 20.0f32)
+    marrow.sim_set_entity_details(s, id, .Some(details(type_id, pos, 20.0f32)))
+    id
+}
+
+priv fn health_of(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: ai.EntityId) -> f32 {
+    let out: f32 = -1.0f32
+    provide { marrow.SimHost(s) } {
+        if marrow.WorldRead.entity_get(id) is .Some(e) { out = e.health }
+    }
+    out
+}
+
+priv fn target_of(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: ai.EntityId) -> u64 {
+    let out: u64 = 0u64
+    provide { marrow.SimHost(s) } { out = marrow.WorldRead.entity_target(id).bits }
+    out
+}
+
+// Every summoned entity of one type, as (id, nbt).
+priv fn summoned(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, type_id: str) -> Vec<(ai.EntityId, str)> {
+    std.sync.Shared.with_mutex<marrow.SimState, Vec<(ai.EntityId, str)>>(s, |mut st: marrow.SimState| -> Vec<(ai.EntityId, str)> {
+        let out: Vec<(ai.EntityId, str)> = Vec.new<(ai.EntityId, str)>()
+        for i in 0u64..st.world_ops.spawned_nbt.len() {
+            if st.world_ops.spawned_nbt[i].type_hash == content.id_hash_full(type_id) {
+                out.push((st.world_ops.spawned_nbt[i].id, st.world_ops.spawned_nbt[i].snbt.clone()))
+            }
+        }
+        move out
+    })
+}
+
+// A charged heart of this kind breaks in a small hit.
+priv fn shatter(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, kind: u8) {
+    give(s, [kind])
+    hit(s, 2.0f32, 1.0f32, "minecraft:generic")
+}
+
+test "an iron heart leaves a golem that drops nothing, and golems go for a weak owner" {
+    let s = world()
+    defer close(move s)
+    shatter(s, IRON)
+    ticks(s, 1u32)
+    let golems = summoned(s, "minecraft:iron_golem")
+    assert golems.len() == 1u64
+    assert golems[0u64].1.contains("DeathLootTable:\"minecraft:empty\"")
+    let near: ai.EntityId = mob(s, "minecraft:iron_golem", 3.5f64)
+    vitals(s, 8.0f32)
+    ticks(s, 10u32)
+    assert target_of(s, near) == 0u64
+    vitals(s, 5.0f32)
+    ticks(s, 10u32)
+    assert target_of(s, near) != 0u64
+}
+
+test "an archery heart shoots at three of the living things near, with punch" {
+    let s = world()
+    defer close(move s)
+    for i in 0u32..5u32 { let _ = mob(s, "minecraft:zombie", 1.0f64 + i.to_f64() * 0.3f64) }
+    let _ = mob(s, "minecraft:zombie", 9.5f64)
+    shatter(s, ARCHERY)
+    ticks(s, 1u32)
+    let arrows = summoned(s, "minecraft:arrow")
+    assert arrows.len() == 3u64
+    assert arrows[0u64].1.contains("minecraft:punch\":2")
+}
+
+test "a blazing heart burns four near, spares pets, and hurts the queued way so hearts can break" {
+    let s = world()
+    defer close(move s)
+    let pet: ai.EntityId = mob(s, "minecraft:wolf", 1.5f64)
+    provide { marrow.SimHost(s) } {
+        let .Some((hi, lo)) = marrow.WorldRead.player_uuid(PLAYER) else { assert false; return }
+        let d: marrow.EntityDetails = details("minecraft:wolf", HERE, 20.0f32)
+        d.flags = marrow.ED_FLAG_LIVING | marrow.ED_FLAG_HAS_OWNER
+        d.owner_uuid_hi = hi
+        d.owner_uuid_lo = lo
+        marrow.sim_set_entity_details(s, pet, .Some(d))
+    }
+    let mobs: Vec<ai.EntityId> = Vec.new<ai.EntityId>()
+    for i in 0u32..5u32 { mobs.push(mob(s, "minecraft:zombie", 1.0f64 + i.to_f64() * 0.5f64)) }
+    marrow.sim_set_entity_details(s, who(PLAYER), .Some(details("minecraft:player", HERE, 20.0f32)))
+    shatter(s, BLAZING)
+    ticks(s, 1u32)
+    assert health_of(s, who(PLAYER)) == 20.0f32
+    let burned: u32 = 0u32
+    for i in 0u64..mobs.len() {
+        if health_of(s, mobs[i]) == 17.0f32 { burned += 1u32 }
+    }
+    assert burned == 4u32 && health_of(s, pet) == 20.0f32
+    // `apply_damage_ex` runs inside the hook, where the host skips `.LivingDamaged`.
+    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
+        st.automation.damage_ex_calls.len()
+    }) == 0u64
+}
+
+test "an evoking heart calls three armed vexes that go for others, not their owner" {
+    let s = world()
+    defer close(move s)
+    shatter(s, EVOKING)
+    ticks(s, 1u32)
+    let vexes = summoned(s, "minecraft:vex")
+    assert vexes.len() == 3u64
+    assert vexes[0u64].1.contains("life_ticks:250") && vexes[0u64].1.contains("minecraft:iron_sword")
+}
+
+// One vex of the player, known to the world.
+priv fn one_vex(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> ai.EntityId {
+    shatter(s, EVOKING)
+    ticks(s, 1u32)
+    let vexes = summoned(s, "minecraft:vex")
+    let id: ai.EntityId = vexes[0u64].0
+    marrow.sim_set_entity_details(s, id, .Some(details("minecraft:vex", HERE, 14.0f32)))
+    id
+}
+
+test "vexes keep hunting in their own dimension after their owner leaves it" {
+    let s = world()
+    defer close(move s)
+    let vex: ai.EntityId = one_vex(s)
+    let prey: ai.EntityId = mob(s, "minecraft:zombie", 3.5f64)
+    let _ = marrow.sim_player_respawn(s, PLAYER, -1i32, HERE, true, true)
+    ticks(s, 20u32)
+    assert target_of(s, vex) == prey.bits
+}
+
+test "vexes leave players in creative alone" {
+    let s = world()
+    defer close(move s)
+    let vex: ai.EntityId = one_vex(s)
+    let other: ai.EntityId = marrow.sim_add_player(s, 2u32, 0i32, marrow.Vec3d { x: 3.5f64, y: 64.0f64, z: 0.5f64 })
+    let _ = other
+    let v: marrow.PlayerVitals = hurtable(20.0f32, 20.0f32)
+    v.game_mode = marrow.GAME_MODE_CREATIVE
+    marrow.sim_set_player_vitals(s, 2u32, .Some(v))
+    marrow.sim_set_entity_details(s, other, .Some(details("minecraft:player", marrow.Vec3d { x: 3.5f64, y: 64.0f64, z: 0.5f64 }, 20.0f32)))
+    ticks(s, 20u32)
+    assert target_of(s, vex) == 0u64
+}
+
+test "a draconic cloud waits a second, then deals 6 once a second to all but its owner" {
+    let s = world()
+    defer close(move s)
+    let inside: ai.EntityId = mob(s, "minecraft:zombie", 1.5f64)
+    shatter(s, DRACONIC)
+    ticks(s, 19u32)
+    assert health_of(s, inside) == 20.0f32
+    ticks(s, 1u32)
+    assert health_of(s, inside) == 14.0f32
+    // Someone who walks in later is hit within a quarter of a second.
+    ticks(s, 2u32)
+    let late: ai.EntityId = mob(s, "minecraft:zombie", 0.8f64)
+    ticks(s, 3u32)
+    assert health_of(s, late) == 14.0f32
+    ticks(s, 14u32)
+    assert health_of(s, inside) == 14.0f32
+    ticks(s, 1u32)
+    assert health_of(s, inside) == 8.0f32
+}
+
+// A blank heart lying in the world.
+priv fn lying(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: f64) -> ai.EntityId {
+    let id: ai.EntityId = mob(s, "minecraft:item", x)
+    let d: marrow.EntityDetails = details("minecraft:item", marrow.Vec3d { x, y: 64.0f64, z: 0.5f64 }, 0.0f32)
+    d.flags = 0u32
+    marrow.sim_set_entity_details(s, id, .Some(d))
+    marrow.sim_set_entity_item(s, id, 0u8, marrow.StackHandle { key: resource.key_from_bits(item_id("blank_heart_aspect")), amount: 1i64, aux_val: 0u64 })
+    id
+}
+
+test "an evoker turns a lone blank heart into an evoking one, and not again for 140 ticks" {
+    let s = world()
+    defer close(move s)
+    let _ = mob(s, "minecraft:evoker", 4.5f64)
+    let _ = lying(s, 6.5f64)
+    ticks(s, 78u32)
+    assert marrow.sim_dropped_items_ex(s).len() == 0u64
+    ticks(s, 1u32)
+    assert marrow.sim_dropped_items_ex(s).len() == 1u64
+    let _ = lying(s, 7.5f64)
+    ticks(s, 120u32)
+    assert marrow.sim_dropped_items_ex(s).len() == 1u64
+    ticks(s, 40u32)
+    assert marrow.sim_dropped_items_ex(s).len() == 2u64
+}
+
+priv fn orb(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, value: i32, count: i32, delay: i32,
+) -> ai.EntityId {
+    let id: ai.EntityId = marrow.sim_add_entity(s, "minecraft:experience_orb", 0i32, HERE, 0.25f32, 0.5f32, 5.0f32)
+    marrow.sim_set_xp_orb_info(s, id, .Some(marrow.XpOrbInfo { value, count, age: 0i32, health: 5i32 }))
+    let ev: marrow.XpOrbEvent = marrow.XpOrbEvent {
+        kind: marrow.XP_ORB_EV_PICKUP, removal_reason: 0u8, flags: marrow.XP_ORB_FLAG_PLAYER_ALIVE, dim: 0i32, orb_id: id,
+        other_orb_id: ai.ENTITY_NULL, player_id: PLAYER, pos: HERE, orb_value: value, orb_count: count, orb_age: 0i32,
+        orb_health: 5i32, other_value: 0i32, other_count: 0i32, other_age: 0i32, player_xp_delay: delay
+    }
+    marrow.sim_set_xp_orb_event(s, .Some(ev))
+    marrow.sim_set_event_cancelled(s, false)
+    provide { marrow.SimHost(s) } { on_xp_orb() }
+    id
+}
+
+priv fn orb_now(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: ai.EntityId) -> (i32, i32) {
+    let out: (i32, i32) = (-1i32, -1i32)
+    provide { marrow.SimHost(s) } {
+        if marrow.WorldRead.xp_orb_get(id) is .Some(o) { out = (o.value, o.count) }
+    }
+    out
+}
+
+test "each charged lapis heart takes 3 experience for one health, only from an orb being picked up" {
+    let s = world()
+    defer close(move s)
+    give(s, [LAPIS, LAPIS, LAPIS])
+    vitals(s, 18.0f32)
+    let waiting_orb: ai.EntityId = orb(s, 10i32, 1i32, 2i32)
+    assert orb_now(s, waiting_orb).0 == 10i32 && cools(s)[0u64] == -1i32
+    // Two health missing: two hearts act, the third stays charged.
+    let id: ai.EntityId = orb(s, 10i32, 1i32, 0i32)
+    let after: Vec<i32> = cools(s)
+    assert orb_now(s, id).0 == 4i32 && after[0u64] == 20i32 && after[1u64] == 20i32 && after[2u64] == -1i32
+}
+
+test "a merged orb loses experience for one pickup only" {
+    let s = world()
+    defer close(move s)
+    give(s, [LAPIS])
+    vitals(s, 10.0f32)
+    let id: ai.EntityId = orb(s, 5i32, 3i32, 0i32)
+    assert orb_now(s, id).0 == 5i32 && orb_now(s, id).1 == 2i32
+    // The mod finishes this pickup itself.
+    assert marrow.sim_event_cancelled(s)
+    assert marrow.sim_player_xp_delay(s, PLAYER) == 2i32
+}
+
+priv fn mob_loot(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, victim: ai.EntityId, type_id: str, killer: u64,
+) -> u32 {
+    let info: marrow.LootContextInfo = marrow.loot_context_info_empty()
+    info.table_hash = content.id_hash_full("minecraft:entities/zombie")
+    info.entity_type_hash = content.id_hash_full(type_id)
+    info.flags = marrow.LOOT_FLAG_HAS_ENTITY
+    let none: [marrow.LootStack; 0] = []
+    marrow.sim_begin_loot_modify_with_entities(s, info, none, marrow.LootEntities {
+        this_entity: victim, attacker: ai.ENTITY_NULL, last_damage_player: ai.EntityId { bits: killer }
+    })
+    provide { marrow.SimHost(s) } { on_loot_modify() }
+    marrow.sim_finish_loot_modify(s).len().to_u32()
+}
+
+test "half the monsters with Heartbleed that a player kills leave a blank heart" {
+    let s = world()
+    defer close(move s)
+    marrow.sim_set_registry_ids(s, content.id_hash_full("minecraft:entity_type"), ["minecraft:cow", "minecraft:zombie"])
+    let cats: [u8; 2] = [1u8, marrow.MOB_CAT_MONSTER]
+    marrow.sim_set_entity_type_categories(s, cats)
+    let bleed: [marrow.EntityEffect; 1] = [marrow.EntityEffect {
+        effect_hash: content.id_hash_full("victus:heartbleed"), amplifier: 0i32, duration_ticks: 100i32, flags: 0u32
+    }]
+    let a: ai.EntityId = mob(s, "minecraft:zombie", 2.5f64)
+    let b: ai.EntityId = mob(s, "minecraft:zombie", 3.5f64)
+    let plain: ai.EntityId = mob(s, "minecraft:zombie", 4.5f64)
+    for id in [a, b, plain] { marrow.sim_set_entity_details(s, id, .Some(details("minecraft:zombie", HERE, 0.0f32))) }
+    marrow.sim_set_entity_effects(s, a, bleed)
+    marrow.sim_set_entity_effects(s, b, bleed)
+    let drops: u32 = 0u32
+    for i in 0u32..200u32 {
+        drops += mob_loot(s, if i % 2u32 == 0u32 { a } else { b }, "minecraft:zombie", 1u64)
+    }
+    assert drops > 70u32 && drops < 130u32
+    for _ in 0u32..10u32 {
+        assert mob_loot(s, a, "minecraft:zombie", 0u64) == 0u32
+        assert mob_loot(s, b, "minecraft:cow", 1u64) == 0u32
+        assert mob_loot(s, plain, "minecraft:zombie", 1u64) == 0u32
+    }
+}
+
+priv fn lose(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: f64, reason: u8) {
+    let ev: marrow.ItemLostEvent = marrow.ItemLostEvent {
+        entity: ai.ENTITY_NULL, dim: 0i32, x, y: 64.2f64, z: 0.5f64, reason, thrower_hi: 0u64, thrower_lo: 0u64,
+        item_hash: item_id("blank_heart_aspect"), count: 64u32, meta_id: 0u32
+    }
+    provide { marrow.SimHost(s) } { on_item_lost(ev) }
+}
+
+test "blank hearts that burn leave one void heart, and nothing else does" {
+    let s = world()
+    defer close(move s)
+    let none: [f32; 0] = []
+    marrow.sim_register_block_state(s, 7u32, "minecraft:fire[age=0]", true, 0u32, 0.0f32, none)
+    provide { marrow.SimHost(s) } { marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 7u32) }
+    lose(s, 0.5f64, marrow.ITEM_LOST_AGE)
+    lose(s, 5.5f64, marrow.ITEM_LOST_DAMAGE)
+    assert marrow.sim_dropped_items_ex(s).len() == 0u64
+    lose(s, 0.5f64, marrow.ITEM_LOST_DAMAGE)
+    assert marrow.sim_dropped_items_ex(s).len() == 1u64
+}
+
+test "diamond armour and ice are put on again after a dimension change" {
+    let s = world()
+    defer close(move s)
+    give(s, [DIAMOND, ICY])
+    ticks(s, 1u32)
+    let armor: u64 = content.id_hash_full("minecraft:armor")
+    let friction: u64 = content.id_hash_full("minecraft:friction_modifier")
+    provide { marrow.SimHost(s) } {
+        assert marrow.WorldWrite.entity_attr_modifier_remove(who(PLAYER), armor, "victus:diamond_0")
+        assert marrow.WorldWrite.entity_attr_modifier_remove(who(PLAYER), friction, "victus:ice")
+    }
+    let _ = marrow.sim_player_respawn(s, PLAYER, 1i32, HERE, true, true)
+    ticks(s, 1u32)
+    provide { marrow.SimHost(s) } {
+        assert marrow.WorldWrite.entity_attr_modifier_remove(who(PLAYER), armor, "victus:diamond_0")
+        assert marrow.WorldWrite.entity_attr_modifier_remove(who(PLAYER), friction, "victus:ice")
+    }
+}
+
+test "a totem heart gives 15 only when it really took a totem" {
+    let s = world()
+    defer close(move s)
+    let totem: marrow.StackHandle = marrow.StackHandle { key: resource.key_from_bits(content.id_hash_full("minecraft:totem_of_undying")), amount: 1i64, aux_val: 0u64 }
+    // A totem in an armour slot cannot be taken.
+    provide { marrow.SimHost(s) } { assert marrow.WorldWrite.set_player_slot(PLAYER, 39u16, totem) }
+    give(s, [TOTEM])
+    hit(s, 20.0f32, 19.0f32, "minecraft:generic")
+    assert waiting(s)[0u64].1 == 5.0f32
+}
+
+test "a save that could not be read is left alone until the world loads again" {
+    let s = world()
+    defer close(move s)
+    let junk: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let key: u64 = content.id_hash_full("victus:hearts")
+    provide { marrow.SimHost(s) } {
+        assert marrow.Save.save_blob(key, junk)
+        on_world_load()
+        let good: Vec<u8> = save_bytes(Vec.new<Owner>())
+        assert marrow.Save.save_blob(key, good.view_of())
+    }
+    ticks(s, 3u32)
+    assert use_item(s, "sweet_heart_aspect", false)
+}
+
+test "the client drops the hearts of the world it has left" {
+    let s = world()
+    defer close(move s)
+    let at: marrow.WorldIdentity = marrow.world_identity_empty()
+    at.source = marrow.WORLD_SOURCE_LOCAL
+    at.world_id[0u64] = 1u8
+    at.world_epoch = 1u64
+    marrow.sim_set_world_identity(s, at)
+    let _ = use_item(s, "cheese_heart_aspect", true)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| { st.loopback = true })
+    ticks(s, 1u32)
+    provide { marrow.SimHost(s) } { on_net_s2c() }
+    assert shown(s) == 1u64
+    at.world_epoch = 2u64
+    at.world_id[0u64] = 2u8
+    marrow.sim_set_world_identity(s, at)
+    marrow.sim_set_hud_phase_context(s, .Some(marrow.hud_phase_context_empty(marrow.HUD_PHASE_POST_HEALTH)))
+    provide { marrow.SimHost(s) } { on_hud_phase() }
+    assert shown(s) == 0u64
+    // The client asks. A looped back packet has no sender, so hand it over as the player's.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        assert st.sent[st.sent.len() - 1u64].payload[0u64] == PKT_ASK
+        st.inbox.clear()
+        let ask: Vec<u8> = Vec.filled<u8>(1u64, PKT_ASK)
+        st.inbox.push((channel(), PLAYER, move ask))
+    })
+    // The server that does have the mod answers.
+    provide { marrow.SimHost(s) } { on_net_c2s() }
+    ticks(s, 1u32)
+    provide { marrow.SimHost(s) } { on_net_s2c() }
+    assert shown(s) == 1u64
+}
+
+priv fn shown(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    let out: u64 = 0u64
+    provide { marrow.SimHost(s) } {
+        if marrow.state_claim_client<std.Box<Client>>(client_new) is .Some(found) {
+            let lease: marrow.StateLease<std.Box<Client>> = move found
+            let v: [Client] = std.Box.view_of_mut<Client>(mut lease.value)
+            out = v[0u64].count
+            marrow.state_release<std.Box<Client>>(move lease)
+        }
+    }
+    out
+}
+test "a vex takes the nearest of those it can hunt" {
+    let s = world()
+    defer close(move s)
+    let vex: ai.EntityId = one_vex(s)
+    let _ = mob(s, "minecraft:zombie", 9.5f64)
+    let near: ai.EntityId = mob(s, "minecraft:zombie", 2.5f64)
+    ticks(s, 20u32)
+    assert target_of(s, vex) == near.bits
+}

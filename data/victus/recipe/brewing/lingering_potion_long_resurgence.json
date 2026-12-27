@@ -1,0 +1,6 @@
+{
+  "type": "minecraft:brewing",
+  "input": {"item": "minecraft:lingering_potion", "potion_contents": {"potions": "victus:resurgence"}},
+  "reagent": {"item": "minecraft:redstone"},
+  "output": {"id": "minecraft:lingering_potion", "components": {"minecraft:potion_contents": {"potion": "victus:long_resurgence"}}}
+}

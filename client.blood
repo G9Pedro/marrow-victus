@@ -1,0 +1,128 @@
+namespace victus
+
+// The client: the pictures inside the player's hearts.
+
+/// Most hearts drawn. Vanilla cannot show more in a way anybody reads.
+pub const MAX_SHOWN: u64 = 128u64
+
+@derive(Copy)
+pub struct Shown {
+    pub kind: u8
+    pub width: u8
+    pub ready: bool
+    pub tint: u32
+}
+
+pub struct Client {
+    pub hearts: [Shown; 128]
+    pub count: u64
+    /// Whether the atlas has been asked for.
+    pub ready: bool
+    /// The world the hearts were told in.
+    pub world: u64
+}
+
+priv fn client_new() -> std.Box<Client> {
+    std.Box.new(Client { hearts: [Shown { kind: 0u8, width: 0u8, ready: false, tint: 0u32 }; 128], count: 0u64, ready: false, world: 0u64 })
+}
+
+/// Reads a message with the hearts. A short or unknown one changes nothing.
+pub fn receive(mut c: Client, bytes: [u8]) {
+    if bytes.len() < 2u64 || bytes[0u64] != PKT_HEARTS { return }
+    let n: u64 = bytes[1u64].to_u64()
+    if bytes.len() != 2u64 + n * 7u64 { return }
+    let count: u64 = if n > MAX_SHOWN { MAX_SHOWN } else { n }
+    for i in 0u64..count {
+        let at: u64 = 2u64 + i * 7u64
+        let tint: u32 = bytes[at + 3u64].to_u32() | (bytes[at + 4u64].to_u32() << 8u32) | (bytes[at + 5u64].to_u32() << 16u32)
+        c.hearts[i] = Shown { kind: bytes[at], width: if bytes[at + 1u64] > 7u8 { 7u8 } else { bytes[at + 1u64] }, ready: bytes[at + 2u64] != 0u8, tint }
+    }
+    c.count = count
+}
+
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui, marrow.WorldRead } {
+    let buf: [u8; 2048] = [0u8; 2048]
+    for _ in 0u32..64u32 {
+        let .Some((_, len)) = marrow.Net.recv(channel(), mut buf) else { break }
+        if len < 2u32 || len > 2048u32 { continue }
+        if buf[0u64] == PKT_ACTIVATE {
+            if buf[1u64] < KINDS {
+                let _: bool = marrow.Ui.display_item_activation(item_id(heart_path(buf[1u64])), 0u32)
+            }
+            continue
+        }
+        let .Some(lease) = marrow.state_claim_client<std.Box<Client>>(client_new) else { return }
+        defer marrow.state_release<std.Box<Client>>(move lease)
+        let v: [Client] = std.Box.view_of_mut<Client>(mut lease.value)
+        receive(mut v[0u64], buf[0u64..len.to_u64()])
+        v[0u64].world = marrow.WorldRead.world_identity().world_epoch
+    }
+}
+
+/// Where vanilla draws heart `index` of the health bar this frame, with its shake and its wave.
+pub fn heart_pos(bars: marrow.HudBarsInfo, index: u64) -> (i32, i32) {
+    let health_hearts: u64 = std.f32.ceil(bars.health_max / 2.0f32).to_u64()
+    let extra: u64 = if bars.absorption > 0i32 { ((bars.absorption + 1i32) / 2i32).to_u64() } else { 0u64 }
+    let x: i32 = bars.health_left + (index % 10u64).to_i32() * 8i32
+    let y: i32 = bars.health_top - (index / 10u64).to_i32() * bars.health_row_height
+    if bars.health + bars.absorption <= 4i32 {
+        // Vanilla draws from the last heart down and takes one random number for each.
+        let seed: u64 = ((bars.gui_ticks.wrapping_mul(312871i32).to_i64() & 0xFFFF_FFFF_FFFFi64).to_u64()) ^ 0x5_DEEC_E66Du64
+        let total: u64 = health_hearts + extra
+        let draws: u64 = if total > index { total - index } else { 1u64 }
+        for _ in 0u64..draws { seed = (seed.wrapping_mul(0x5_DEEC_E66Du64).wrapping_add(0xBu64)) & 0xFFFF_FFFF_FFFFu64 }
+        y += (seed >> 47u64).to_i32()
+    }
+    if index < health_hearts && index.to_i32() == bars.regen_heart_index { y -= 2i32 }
+    (x, y)
+}
+
+priv fn atlas() -> u64 { std.hash.xxh64("victus:textures/gui/hearts.png", 0u64) }
+
+priv fn blit(u: u32, v: u32, w: u32, h: u32, x: i32, y: i32, rgb: u32) needs { marrow.Ui } {
+    let src: marrow.Rect = marrow.Rect { x: u.to_f32(), y: v.to_f32(), w: w.to_f32(), h: h.to_f32() }
+    let dst: marrow.Rect = marrow.Rect { x: x.to_f32(), y: y.to_f32(), w: w.to_f32(), h: h.to_f32() }
+    let _: bool = marrow.Ui.sprite(atlas(), src, dst, 0xFF00_0000u32 | rgb)
+}
+
+/// The filled part of one picture of the atlas, inside a heart.
+priv fn picture(index: u32, width: u8, x: i32, y: i32, rgb: u32) needs { marrow.Ui } {
+    blit((index % 8u32) * 8u32, (index / 8u32) * 8u32, width.to_u32(), 7u32, x + 1i32, y + 1i32, rgb)
+}
+
+/// Draws every heart's picture over the health bar, and an outline while any is charging.
+pub fn draw(c: Client, bars: marrow.HudBarsInfo) needs { marrow.Ui } {
+    let charging: bool = false
+    for i in 0u64..c.count {
+        if !c.hearts[i].ready { charging = true }
+    }
+    for i in 0u64..c.count {
+        let (x, y) = heart_pos(bars, i)
+        if charging { blit(55u32, 55u32, 9u32, 9u32, x, y, 0xFFFFFFu32) }
+        let h: Shown = c.hearts[i]
+        if h.width == 0u8 { continue }
+        picture(texture_index(h.kind), h.width, x, y, 0xFFFFFFu32)
+        if h.kind == POTION { picture(8u32, h.width, x, y, h.tint) }
+    }
+}
+
+pub fn on_hud_phase() needs { marrow.Core, marrow.Net, marrow.Ui, marrow.WorldRead } {
+    let .Some(ctx) = marrow.Ui.hud_phase_context() else { return }
+    if ctx.phase != marrow.HUD_PHASE_POST_HEALTH { return }
+    let .Some(lease) = marrow.state_claim_client<std.Box<Client>>(client_new) else { return }
+    defer marrow.state_release<std.Box<Client>>(move lease)
+    let v: [Client] = std.Box.view_of_mut<Client>(mut lease.value)
+    if v[0u64].count == 0u64 { return }
+    // Hearts of a world that was left are not drawn over another one, which may be a server
+    // without this mod. A server with it sends them again when asked.
+    if marrow.WorldRead.world_identity().world_epoch != v[0u64].world {
+        v[0u64].count = 0u64
+        let ask: [u8; 1] = [PKT_ASK]
+        let _: bool = marrow.Net.send_server(channel(), ask)
+        return
+    }
+    let .Some(bars) = marrow.Ui.hud_bars() else { return }
+    if (bars.flags & marrow.HUD_BAR_FLAG_HEALTH_VISIBLE) == 0u32 { return }
+    if !v[0u64].ready { v[0u64].ready = marrow.Ui.sprite_require("victus:textures/gui/hearts.png") }
+    draw(v[0u64], bars)
+}

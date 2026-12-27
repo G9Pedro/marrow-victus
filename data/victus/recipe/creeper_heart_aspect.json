@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "tst",
+    "sus",
+    "tst"
+  ],
+  "key": {
+    "s": "minecraft:gunpowder",
+    "u": "victus:blank_heart_aspect",
+    "t": "minecraft:tnt"
+  },
+  "result": {
+    "id": "victus:creeper_heart_aspect"
+  }
+}

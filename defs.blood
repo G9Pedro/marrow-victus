@@ -1,0 +1,189 @@
+namespace victus
+
+// The hearts, the three other items, the two effects and their potions.
+
+pub const NS: str = "victus"
+
+/// Kinds of heart aspect, in upstream's order.
+pub const KINDS: u8 = 19u8
+pub const GRILLED: u8 = 0u8
+pub const BUNDLE: u8 = 1u8
+pub const CREEPER: u8 = 2u8
+pub const DIAMOND: u8 = 3u8
+pub const LIGHT: u8 = 4u8
+pub const OCEAN: u8 = 5u8
+pub const TOTEM: u8 = 6u8
+pub const POTION: u8 = 7u8
+pub const ARCHERY: u8 = 8u8
+pub const BLAZING: u8 = 9u8
+pub const DRACONIC: u8 = 10u8
+pub const EMERALD: u8 = 11u8
+pub const EVOKING: u8 = 12u8
+pub const GOLDEN: u8 = 13u8
+pub const ICY: u8 = 14u8
+pub const IRON: u8 = 15u8
+pub const LAPIS: u8 = 16u8
+pub const SWEET: u8 = 17u8
+pub const CHEESE: u8 = 18u8
+
+/// The item of a heart kind.
+pub fn heart_path(kind: u8) -> str {
+    match kind {
+        0u8 => "grilled_heart_aspect",
+        1u8 => "bundle_heart_aspect",
+        2u8 => "creeper_heart_aspect",
+        3u8 => "diamond_heart_aspect",
+        4u8 => "light_heart_aspect",
+        5u8 => "ocean_heart_aspect",
+        6u8 => "totem_heart_aspect",
+        7u8 => "potion_heart_aspect",
+        8u8 => "archery_heart_aspect",
+        9u8 => "blazing_heart_aspect",
+        10u8 => "draconic_heart_aspect",
+        11u8 => "emerald_heart_aspect",
+        12u8 => "evoking_heart_aspect",
+        13u8 => "golden_heart_aspect",
+        14u8 => "icy_heart_aspect",
+        15u8 => "iron_heart_aspect",
+        16u8 => "lapis_heart_aspect",
+        17u8 => "sweet_heart_aspect",
+        _ => "cheese_heart_aspect",
+    }
+}
+
+/// Ticks a heart of this kind needs to charge (upstream's numbers).
+pub fn recharge_ticks(kind: u8) -> i32 {
+    match kind {
+        0u8 => 60i32,
+        1u8 => 100i32,
+        2u8 => 200i32,
+        3u8 => 50i32,
+        4u8 => 1200i32,
+        5u8 => 50i32,
+        6u8 => 3000i32,
+        7u8 => 20i32,
+        8u8 => 40i32,
+        9u8 => 50i32,
+        10u8 => 100i32,
+        11u8 => 40i32,
+        12u8 => 100i32,
+        13u8 => 100i32,
+        14u8 => 40i32,
+        15u8 => 300i32,
+        16u8 => 20i32,
+        17u8 => 50i32,
+        _ => 600i32,
+    }
+}
+
+/// Where the picture of a kind is in `textures/gui/hearts.png`.
+pub fn texture_index(kind: u8) -> u32 {
+    match kind {
+        0u8 => 3u32,
+        1u8 => 2u32,
+        2u8 => 6u32,
+        3u8 => 1u32,
+        4u8 => 5u32,
+        5u8 => 4u32,
+        6u8 => 0u32,
+        7u8 => 7u32,
+        8u8 => 14u32,
+        9u8 => 9u32,
+        10u8 => 11u32,
+        11u8 => 18u32,
+        12u8 => 12u32,
+        13u8 => 16u32,
+        14u8 => 10u32,
+        15u8 => 17u32,
+        16u8 => 15u32,
+        17u8 => 13u32,
+        _ => 19u32,
+    }
+}
+
+pub fn item_id(path: str) -> u64 { content.id_hash_full("victus:$path") }
+
+/// The heart kind an item holds.
+pub fn kind_of(item: u64) -> Option<u8> {
+    for k in 0u8..KINDS {
+        if item == item_id(heart_path(k)) { return .Some(k) }
+    }
+    .None
+}
+
+priv fn item(nutrition: u16, saturation: f32, flags: u32, max_stack: u16) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, max_stack, durability: 0u32,
+        rarity: content.RARITY_COMMON,
+        category: if max_stack == 1u16 { content.ITEM_FOOD } else { content.ITEM_PLAIN },
+        attack_dmg: 0.0f32, attack_speed: 0.0f32, mining_speed: 1.0f32, harvest_tier: 0u8, enchantability: 0u16,
+        armor_slot: content.ARMOR_NONE, armor_pts: 0.0f32, toughness: 0.0f32, knockback_res: 0.0f32, energy_cap: 0u64,
+        nutrition, saturation, flags, block_id: 0u32, model_id: 0u32, tab_id: content.CREATIVE_TAB_UNASSIGNED
+    }
+}
+
+priv fn effect(color_rgba: u32, category: u8) -> content.EffectDef {
+    content.EffectDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, color_rgba, category, is_instant: false, tick_interval: 0u32,
+        flags: 0u32
+    }
+}
+
+priv fn edible(mut pack: content.ContentPackBuilder, path: str) {
+    let extras: content.ItemExtras = content.item_extras_empty()
+    extras.flags = content.MITX_FLAG_ALWAYS_EDIBLE
+    let _: bool = pack.set_item_extras(NS, path, extras)
+}
+
+/// Adds an item to the tab after `before`: a tab is sorted by name otherwise.
+priv fn placed_after(mut pack: content.ContentPackBuilder, path: str, before: str) {
+    let _: bool = pack.add_item_tab_placement(NS, path, NS, "victus", "victus:$before")
+}
+
+/// Registers the content pack.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    let tab: content.CreativeTabDef = content.CreativeTabDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, title_off: 0u32, title_len: 0u32,
+        icon_item_id: content.CREATIVE_TAB_ICON_NONE, sort_order: 0u16, flags: 0u16
+    }
+    pack.add_creative_tab_with_icon(NS, "victus", "itemGroup.victus.victus", tab, NS, "void_heart_aspect")
+    let before: str = ""
+    for k in 0u8..KINDS {
+        let path: str = heart_path(k)
+        // Upstream: 4 hunger, saturation modifier 0.5, always edible, one per slot.
+        pack.add_item_in_tab(NS, path, item(4u16, 0.5f32, 0u32, 1u16), NS, "victus")
+        edible(mut pack, path)
+        let _: bool = pack.add_item_tooltip_styled(NS, path, "item.victus.$path.description", 0x555555u32,
+            content.ITEM_TOOLTIP_FLAG_HAS_COLOR)
+        let ticks: i32 = recharge_ticks(k)
+        let _: bool = pack.add_item_tooltip_styled(NS, path, "text.victus.recharge_duration.$ticks", 0x5555FFu32,
+            content.ITEM_TOOLTIP_FLAG_HAS_COLOR)
+        if k != 0u8 { placed_after(mut pack, path, before) }
+        before = path
+    }
+    pack.add_item_in_tab(NS, "void_heart_aspect", item(0u16, 0.0f32, content.ITEM_FIREPROOF, 1u16), NS, "victus")
+    edible(mut pack, "void_heart_aspect")
+    placed_after(mut pack, "void_heart_aspect", before)
+    pack.add_item_in_tab(NS, "broken_heart", item(0u16, 0.0f32, 0u32, 1u16), NS, "victus")
+    edible(mut pack, "broken_heart")
+    placed_after(mut pack, "broken_heart", "void_heart_aspect")
+    pack.add_item_in_tab(NS, "blank_heart_aspect", item(0u16, 0.0f32, 0u32, 64u16), NS, "victus")
+    placed_after(mut pack, "blank_heart_aspect", "broken_heart")
+
+    pack.add_effect(NS, "heartbleed", effect(0xAE0000FFu32, content.EFF_NEUTRAL))
+    pack.add_effect(NS, "resurgence", effect(0xAE7733FFu32, content.EFF_BENEFICIAL))
+    pack.add_potion_simple(NS, "heartbleed", "heartbleed", "victus:heartbleed", 400i32, 0u8)
+    pack.add_potion_simple(NS, "resurgence", "resurgence", "victus:resurgence", 400i32, 0u8)
+    pack.add_potion_simple(NS, "long_resurgence", "resurgence", "victus:resurgence", 800i32, 0u8)
+    pack.add_potion_simple(NS, "strong_resurgence", "resurgence", "victus:resurgence", 200i32, 1u8)
+}
+
+pub fn on_init() needs { marrow.Core, marrow.Save, marrow.Ui } {
+    marrow.state_drop_server<std.Box<Server>>()
+    marrow.state_drop_client<std.Box<Client>>()
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_server<std.Box<Server>>()
+    marrow.state_drop_client<std.Box<Client>>()
+}
